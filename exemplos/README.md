@@ -10,6 +10,8 @@ Passo a passo para mostrar o MiniDocker com três aplicações de uso real:
 
 E o [`minicompose.ini`](minicompose.ini), que sobe o processador (3 réplicas) e o painel juntos.
 
+> **Demonstração curta das novidades:** o exemplo [`site`](site) é um site de uma página só. Você edita o HTML durante a apresentação e vê, lado a lado, o container que muda (volume) e o que não muda (cópia da imagem). Pelos botões da página, ele também mostra portas, réplicas, confinamento, restart, erros do kernel e compose. O roteiro está em [site/README.md](site/README.md).
+
 > **Sem tempo?** Pule para o [passo 10](#10-tudo-junto-compose): um `compose up` mostra imagens, volumes, rede, réplicas e logs de uma vez.
 
 As saídas abaixo são ilustrativas: ids, horários e nomes mudam a cada execução.

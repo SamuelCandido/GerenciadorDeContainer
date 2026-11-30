@@ -117,6 +117,7 @@ Para apresentar, siga o roteiro em [exemplos/README.md](exemplos/README.md): cad
 | [`exemplos/backup`](exemplos/backup) | **Roda e termina** | Compacta uma pasta do host num `.zip` datado, guarda num volume e apaga os backups antigos | Um job agendado, uma migração de banco |
 | [`exemplos/processador`](exemplos/processador) | **Fica rodando** | Vigia uma pasta de fila; para cada log que chega, gera um relatório (linhas, erros, avisos) | Um worker de fila |
 | [`exemplos/painel`](exemplos/painel) | **Serviço web** | Site em `http://localhost:8080` com os relatórios do processador | Um servidor web, uma API |
+| [`exemplos/site`](exemplos/site) | **Demonstração** | Site estático: edite o HTML e veja que só o container com volume muda, não o que usa a cópia da imagem. Botões testam confinamento, restart e limite de memória | Um deploy de site; roteiro em [exemplos/site/README.md](exemplos/site/README.md) |
 
 O sistema inteiro — 3 processadores e o painel — sobe com um comando:
 

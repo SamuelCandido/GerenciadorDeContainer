@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<title>MiniDocker</title>
+<style>
+  /* Troque a cor e veja quem muda: o container "ao vivo" ou o "congelado" */
+  :root { --cor: #2563eb; }
+  body { font-family: "Segoe UI", sans-serif; margin: 0; background: #f4f6fb; color: #1d2330; }
+  header { background: var(--cor); color: #fff; padding: 2.5rem 2rem; }
+  header h1 { margin: 0; font-size: 2.4rem; }
+  main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 2rem; }
+  .cards { display: flex; flex-wrap: wrap; gap: 1rem; margin: 1rem 0 2rem; }
+  .card { background: #fff; border-radius: 10px; padding: 1rem 1.4rem; box-shadow: 0 1px 3px #0002; }
+  .card b { display: block; font-size: 1.6rem; color: var(--cor); }
+  a.botao { display: inline-block; margin: .3rem .4rem .3rem 0; padding: .6rem 1rem; border-radius: 8px;
+            background: #fff; color: var(--cor); text-decoration: none; box-shadow: 0 1px 3px #0003; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Versão 1</h1>
+  <div>{{MENSAGEM}}</div>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><b>{{CONTAINER}}</b>container que respondeu</div>
+    <div class="card"><b>{{VISITAS}}</b>visitas neste container</div>
+    <div class="card"><b>{{HORA}}</b>hora da resposta</div>
+  </div>
+
+  <p>Edite <code>exemplos\site\app\www\index.html</code> (troque o título ou a <code>--cor</code>)
+     e recarregue as duas abas.</p>
+
+  <h3>Testes</h3>
+  <a class="botao" href="/invadir">Confinamento: onde consigo gravar?</a>
+  <a class="botao" href="/estourar">Estourar o limite de memória</a>
+  <a class="botao" href="/quebrar">Derrubar o servidor (código 1)</a>
+</main>
+</body>
+</html>

@@ -43,13 +43,13 @@ public class ComposeELogsTestes : IDisposable
             """);
 
         Assert.Equal("relatorios", compose.Projeto);
-        Assert.Equal(["processador", "painel"], compose.Servicos.Select(s => s.Nome));
+        Assert.Equal(new[] { "processador", "painel" }, compose.Servicos.Select(s => s.Nome));
 
         var processador = compose.Servicos[0];
         Assert.Equal("processador:2.0", processador.Imagem);
         Assert.Null(processador.Build);
         Assert.Equal(3, processador.Replicas);
-        Assert.Equal(["fila:fila"], processador.Volumes);
+        Assert.Equal(new[] { "fila:fila" }, processador.Volumes);
         Assert.Equal(64L << 20, processador.Limites.MemoriaMaximaBytes);
         Assert.Equal(10, processador.Limites.ProcessosMaximos);
         Assert.Equal(3, processador.Reinicio.MaximoTentativas);
@@ -57,8 +57,8 @@ public class ComposeELogsTestes : IDisposable
         var painel = compose.Servicos[1];
         Assert.Equal("painel", painel.Imagem);
         Assert.Equal(Path.Combine(diretorioTemporario, "painel"), painel.Build);
-        Assert.Equal(["8080:80"], painel.Portas);
-        Assert.Equal([$"{Path.Combine(diretorioTemporario, "fila")}:fila:ro"], painel.Volumes);
+        Assert.Equal(new[] { "8080:80" }, painel.Portas);
+        Assert.Equal(new[] { Path.Combine(diretorioTemporario, "fila") + ":fila:ro" }, painel.Volumes);
         Assert.Equal("Logs", painel.Ambiente["TITULO"]);
         Assert.Equal("producao", painel.Ambiente["MODO"]);
         Assert.Equal(ModoReinicio.Sempre, painel.Reinicio.Modo);
@@ -67,7 +67,7 @@ public class ComposeELogsTestes : IDisposable
     [Fact]
     public void SemProjetoUsaONomeDaPasta()
     {
-        var compose = ArquivoCompose.Interpretar(["[web]", "imagem = x"], Path.Combine(diretorioTemporario, "Meu Sistema"));
+        var compose = ArquivoCompose.Interpretar(new[] { "[web]", "imagem = x" }, Path.Combine(diretorioTemporario, "Meu Sistema"));
 
         Assert.Equal("meu-sistema", compose.Projeto);
     }
@@ -91,6 +91,16 @@ public class ComposeELogsTestes : IDisposable
     }
 
     [Fact]
+    public void ArquivoInexistenteIndicaOpcaoFile()
+    {
+        var inexistente = Path.Combine(diretorioTemporario, "nao-existe.ini");
+
+        var erro = Assert.Throws<FileNotFoundException>(() => ArquivoCompose.Ler(inexistente));
+
+        Assert.Contains("--file", erro.Message);
+    }
+
+    [Fact]
     public void SubirCriaAsReplicasEDescerRemoveSoOProjeto()
     {
         CriarPasta("app", ("app.bat", "@echo off"));
@@ -111,16 +121,16 @@ public class ComposeELogsTestes : IDisposable
 
         var conteineres = compose.Subir(definicao);
 
-        Assert.Equal(["worker-1", "worker-2", "web-1"], conteineres.Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-1", "worker-2", "web-1" }, conteineres.Select(c => c.Nome));
         Assert.All(conteineres, c => Assert.Equal("loja", c.Projeto));
         Assert.Equal("app.bat", servico.Obter("web-1").Comando);
         Assert.Equal(8080, servico.Obter("web-1").Portas.Single().PortaHost);
 
-        // Subir de novo não duplica nada.
+        // Subir de novo nao duplica nada.
         Assert.Equal(3, compose.Subir(definicao).Count);
 
         Assert.Equal(3, compose.Derrubar("loja").Count);
-        Assert.Equal(["de-fora"], servico.Listar().Select(c => c.Nome));
+        Assert.Equal(new[] { "de-fora" }, servico.Listar().Select(c => c.Nome));
     }
 
     [Fact]
@@ -133,7 +143,7 @@ public class ComposeELogsTestes : IDisposable
 
         compose.Subir(Interpretar("[worker]\nbuild = app\nreplicas = 1"));
 
-        Assert.Equal(["worker-1"], servico.ListarGrupo("worker").Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-1" }, servico.ListarGrupo("worker").Select(c => c.Nome));
     }
 
     [Fact]
@@ -168,22 +178,22 @@ public class ComposeELogsTestes : IDisposable
         GravarLog(b, (inicio.AddSeconds(1), "b1"), (inicio.AddSeconds(3), "b2"));
 
         var lidas = new List<LinhaLog>();
-        servico.LerLogs(["w-1", "w-2"], seguir: false, lidas.Add);
+        servico.LerLogs(new[] { "w-1", "w-2" }, false, lidas.Add);
 
-        Assert.Equal(["a1", "b1", "a2", "b2"], lidas.Select(l => l.Texto));
-        Assert.Equal(["w-1", "w-2", "w-1", "w-2"], lidas.Select(l => l.Conteiner));
+        Assert.Equal(new[] { "a1", "b1", "a2", "b2" }, lidas.Select(l => l.Texto));
+        Assert.Equal(new[] { "w-1", "w-2", "w-1", "w-2" }, lidas.Select(l => l.Conteiner));
     }
 
     [Fact]
     public void VolumeSoLeituraEGravavelNaMesmaPastaConflitam()
     {
         var pasta = Path.Combine(diretorioTemporario, "fila");
-        var gravavel = servico.Criar("proc", "scratch", "x", new OpcoesConteiner { Volumes = [$"{pasta}:fila"] });
-        var leitor = servico.Criar("painel", "scratch", "x", new OpcoesConteiner { Volumes = [$"{pasta}/saida:saida:ro"] });
-        var igual = servico.Criar("outro", "scratch", "x", new OpcoesConteiner { Volumes = [$"{pasta}:fila"] });
+        var gravavel = servico.Criar("proc", "scratch", "x", new OpcoesConteiner { Volumes = new[] { pasta + ":fila" } });
+        var leitor = servico.Criar("painel", "scratch", "x", new OpcoesConteiner { Volumes = new[] { pasta + "/saida:saida:ro" } });
+        var igual = servico.Criar("outro", "scratch", "x", new OpcoesConteiner { Volumes = new[] { pasta + ":fila" } });
 
-        Assert.Throws<InvalidOperationException>(() => ServicoConteiner.VerificarConflitoDeVolumes(leitor, [gravavel]));
-        ServicoConteiner.VerificarConflitoDeVolumes(igual, [gravavel]);
+        Assert.Throws<InvalidOperationException>(() => ServicoConteiner.VerificarConflitoDeVolumes(leitor, new[] { gravavel }));
+        ServicoConteiner.VerificarConflitoDeVolumes(igual, new[] { gravavel });
     }
 
     private void GravarLog(Conteiner conteiner, params (DateTime Momento, string Texto)[] linhas)

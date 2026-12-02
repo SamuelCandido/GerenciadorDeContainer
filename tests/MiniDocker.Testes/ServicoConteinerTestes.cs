@@ -31,10 +31,11 @@ public class ServicoConteinerTestes : IDisposable
     [FatoWindows]
     public void ExecutarContabilizaOGrupoDeProcessosInteiro()
     {
-        // O ping dura cerca de um segundo e roda como filho do cmd.exe. Isso
-        // garante que a atribuicao ao Job Object vence a corrida e que ha dois
-        // processos no grupo, provando que a contabilidade cobre os netos.
-        var conteiner = servico.Executar("c1", "scratch", "ping -n 2 127.0.0.1 > nul");
+        // O PowerShell roda como filho do cmd.exe e aguarda 200 ms. Isso garante
+        // que há ao menos dois processos no grupo em integridade Low, provando que
+        // a contabilidade cobre os netos e que o código de saída é 0.
+        var conteiner = servico.Executar("c1", "scratch",
+            @"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command ""Start-Sleep -Milliseconds 200""");
 
         Assert.Equal(0, conteiner.CodigoSaida);
         Assert.True(conteiner.TotalProcessos >= 2,
@@ -116,7 +117,7 @@ public class ServicoConteinerTestes : IDisposable
         var log = new List<string>();
         servico.LerLogs("c1", seguir: false, log.Add);
 
-        Assert.Equal(["linha", "linha"], log);
+        Assert.Equal(new[] { "linha", "linha" }, log);
     }
 
     [FatoWindows]
@@ -140,21 +141,36 @@ public class ServicoConteinerTestes : IDisposable
         // stop + start, o arquivo tem duas linhas: é o mesmo container, com o
         // mesmo sistema de arquivos — não um novo criado da imagem.
         var original = servico.Criar("c1", "scratch", "echo iniciou>> vezes.txt & ping -n 60 127.0.0.1");
+        var arquivo = Path.Combine(original.CaminhoRootFs, "vezes.txt");
+
         var primeiro = Task.Run(() => servico.Iniciar("c1"));
-        EsperarExecucao("c1");
-        servico.Parar("c1");
-        primeiro.Wait(TimeSpan.FromSeconds(10));
+        try
+        {
+            EsperarExecucao("c1");
+            EsperarLinhas(arquivo, 1);
+        }
+        finally
+        {
+            servico.Parar("c1");
+            primeiro.Wait(TimeSpan.FromSeconds(10));
+        }
 
         var segundo = Task.Run(() => servico.Iniciar("c1"));
-        EsperarExecucao("c1");
+        try
+        {
+            EsperarExecucao("c1");
+            EsperarLinhas(arquivo, 2);
 
-        var conteiner = servico.Obter("c1");
-        Assert.Equal(EstadoConteiner.Executando, conteiner.Estado);
-        Assert.Equal(original.Id, conteiner.Id);
-        Assert.Equal(2, File.ReadAllLines(Path.Combine(conteiner.CaminhoRootFs, "vezes.txt")).Length);
-
-        servico.Parar("c1");
-        segundo.Wait(TimeSpan.FromSeconds(10));
+            var conteiner = servico.Obter("c1");
+            Assert.Equal(EstadoConteiner.Executando, conteiner.Estado);
+            Assert.Equal(original.Id, conteiner.Id);
+            Assert.Equal(2, File.ReadAllLines(arquivo).Length);
+        }
+        finally
+        {
+            servico.Parar("c1");
+            segundo.Wait(TimeSpan.FromSeconds(10));
+        }
     }
 
     [FatoWindows]
@@ -356,10 +372,46 @@ public class ServicoConteinerTestes : IDisposable
     private void EsperarExecucao(string nome)
     {
         var limite = DateTime.UtcNow.AddSeconds(10);
-        while (servico.Obter(nome) is not { Estado: EstadoConteiner.Executando, IdProcesso: not null })
+        while (true)
         {
+            var c = servico.Obter(nome);
+            if (c.Estado == EstadoConteiner.Executando && c.IdProcesso != null)
+            {
+                return;
+            }
+
             Assert.True(DateTime.UtcNow < limite, "O container nao entrou em execucao.");
             Thread.Sleep(20);
+        }
+    }
+
+    private static void EsperarLinhas(string caminho, int quantidade)
+    {
+        var limite = DateTime.UtcNow.AddSeconds(10);
+        while (!File.Exists(caminho) || LerLinhasCompartilhado(caminho) < quantidade)
+        {
+            Assert.True(DateTime.UtcNow < limite, $"Esperado ao menos {quantidade} linha(s) em '{caminho}'.");
+            Thread.Sleep(20);
+        }
+    }
+
+    private static int LerLinhasCompartilhado(string caminho)
+    {
+        try
+        {
+            using var fluxo = new FileStream(caminho, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var leitor = new StreamReader(fluxo);
+            var total = 0;
+            while (leitor.ReadLine() is not null)
+            {
+                total++;
+            }
+
+            return total;
+        }
+        catch (IOException)
+        {
+            return 0;
         }
     }
 

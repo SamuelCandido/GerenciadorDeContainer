@@ -5,13 +5,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace MiniDocker.Nucleo.Interop;
 
-/// <summary>
-/// Um processo criado direto com <c>CreateProcess</c>, sempre
-/// <b>suspenso</b>. A thread principal nasce com o contador de suspensão em 1
-/// e o escalonador não a executa até <see cref="Retomar"/>. Nesse intervalo o
-/// processo é posto no Job Object, então ele não executa nenhuma instrução fora
-/// do grupo — a corrida da Etapa 1 deixa de existir. É o que o Docker faz.
-/// </summary>
+// Cria o processo suspenso para entrar no Job Object antes de executar.
 internal sealed class ProcessoNativo : IDisposable
 {
     private readonly SafeKernelHandle thread;
@@ -27,13 +21,6 @@ internal sealed class ProcessoNativo : IDisposable
 
     public int Id { get; }
 
-    /// <param name="linhaComando">Linha de comando completa, já com as aspas.</param>
-    /// <param name="token">Token do novo processo; <c>null</c> usa o deste processo.</param>
-    /// <param name="saida">
-    /// Ponta herdável de um pipe para stdout e stderr; <c>null</c> faz o
-    /// processo usar o console de quem chamou (<c>-it</c>, <c>exec</c>).
-    /// </param>
-    /// <param name="entrada">Handle herdável para stdin, usado junto com <paramref name="saida"/>.</param>
     public static ProcessoNativo CriarSuspenso(
         string aplicacao,
         string linhaComando,
@@ -45,34 +32,45 @@ internal sealed class ProcessoNativo : IDisposable
     {
         var inicio = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
         var sinalizadores = NativeMetodosProcesso.CreateSuspended | NativeMetodosProcesso.CreateUnicodeEnvironment;
-        var redirecionar = saida is not null;
+        var redirecionar = saida != null;
 
         if (redirecionar)
         {
             inicio.dwFlags = NativeMetodosProcesso.StartfUseStdHandles;
-            inicio.hStdInput = entrada?.DangerousGetHandle() ?? IntPtr.Zero;
+            inicio.hStdInput = entrada != null ? entrada.DangerousGetHandle() : IntPtr.Zero;
             inicio.hStdOutput = saida!.DangerousGetHandle();
             inicio.hStdError = saida.DangerousGetHandle();
-            // Sem console próprio: o shim não tem console e o Windows abriria
-            // uma janela nova para o cmd.exe.
             sinalizadores |= NativeMetodosProcesso.CreateNoWindow;
         }
 
-        // O CreateProcess pode escrever na linha de comando; por isso um buffer
-        // mutável, e não uma string.
         var comando = new StringBuilder(linhaComando, linhaComando.Length + 1);
-        var blocoAmbiente = Marshal.StringToHGlobalUni(MontarBlocoAmbiente(ambiente));
+        var blocoAmbiente = IntPtr.Zero;
+        var desktop = IntPtr.Zero;
 
         try
         {
+            blocoAmbiente = Marshal.StringToHGlobalUni(MontarBlocoAmbiente(ambiente));
+            if (token != null)
+            {
+                // Evita erro 0xC0000142 em processos Low que carregam user32/CLR.
+                desktop = Marshal.StringToHGlobalUni(string.Empty);
+                inicio.lpDesktop = desktop;
+            }
+
             PROCESS_INFORMATION informacao;
-            var criado = token is null
-                ? NativeMetodosProcesso.CreateProcessW(
+            bool criado;
+            if (token == null)
+            {
+                criado = NativeMetodosProcesso.CreateProcessW(
                     aplicacao, comando, IntPtr.Zero, IntPtr.Zero, redirecionar, sinalizadores,
-                    blocoAmbiente, diretorio, ref inicio, out informacao)
-                : NativeMetodosProcesso.CreateProcessAsUserW(
+                    blocoAmbiente, diretorio, ref inicio, out informacao);
+            }
+            else
+            {
+                criado = NativeMetodosProcesso.CreateProcessAsUserW(
                     token, aplicacao, comando, IntPtr.Zero, IntPtr.Zero, redirecionar, sinalizadores,
                     blocoAmbiente, diretorio, ref inicio, out informacao);
+            }
 
             if (!criado)
             {
@@ -84,10 +82,10 @@ internal sealed class ProcessoNativo : IDisposable
         finally
         {
             Marshal.FreeHGlobal(blocoAmbiente);
+            Marshal.FreeHGlobal(desktop);
         }
     }
 
-    /// <summary>Libera a thread principal: só agora o processo começa a executar.</summary>
     public void Retomar()
     {
         if (NativeMetodosProcesso.ResumeThread(thread) == uint.MaxValue)
@@ -96,9 +94,11 @@ internal sealed class ProcessoNativo : IDisposable
         }
     }
 
-    public void Encerrar(uint codigoSaida = 1) => NativeMetodosProcesso.TerminateProcess(Handle, codigoSaida);
+    public void Encerrar(uint codigoSaida = 1)
+    {
+        NativeMetodosProcesso.TerminateProcess(Handle, codigoSaida);
+    }
 
-    /// <summary>Espera só este processo — não os netos nem o fim dos pipes.</summary>
     public int AguardarSaida()
     {
         NativeMetodosProcesso.WaitForSingleObject(Handle, NativeMetodosProcesso.Infinito);
@@ -116,17 +116,13 @@ internal sealed class ProcessoNativo : IDisposable
         Handle.Dispose();
     }
 
-    /// <summary>
-    /// O bloco de ambiente que o <c>CreateProcess</c> espera: <c>CHAVE=valor\0</c>
-    /// repetido, ordenado sem diferenciar maiúsculas, terminado por outro <c>\0</c>
-    /// (acrescentado pelo <c>StringToHGlobalUni</c>).
-    /// </summary>
     private static string MontarBlocoAmbiente(IReadOnlyDictionary<string, string> ambiente)
     {
         var bloco = new StringBuilder();
-        foreach (var (chave, valor) in ambiente.OrderBy(v => v.Key, StringComparer.OrdinalIgnoreCase))
+        var ordenado = ambiente.OrderBy(v => v.Key, StringComparer.OrdinalIgnoreCase);
+        foreach (var par in ordenado)
         {
-            bloco.Append(chave).Append('=').Append(valor).Append('\0');
+            bloco.Append(par.Key).Append('=').Append(par.Value).Append('\0');
         }
 
         if (bloco.Length == 0)

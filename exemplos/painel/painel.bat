@@ -4,7 +4,7 @@ rem  Painel web com os relatorios gerados pelo processador.
 rem
 rem  Imagem sem MiniDockerfile: este .bat vira o comando padrao.
 rem    minidocker build -t painel exemplos\painel
-rem    minidocker run -d --name painel -p 8080:80 -v C:\demo\fila:fila:ro painel
+rem    minidocker run -d --name painel -p 8080:80 -v C:\demo\fila:fila painel
 rem    abra http://localhost:8080
 rem
 rem  O servidor escuta na porta que o MiniDocker entrega em %PORT%; quem

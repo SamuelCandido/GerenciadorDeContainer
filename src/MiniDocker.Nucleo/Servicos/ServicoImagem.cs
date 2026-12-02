@@ -34,31 +34,38 @@ public class ServicoImagem : IServicoImagem
         string? comando = null,
         IReadOnlyDictionary<string, string>? ambiente = null)
     {
-        var (nomeRepositorio, tag) = ReferenciaImagem.Separar(referencia);
+        var separada = ReferenciaImagem.Separar(referencia);
         contexto = Path.GetFullPath(contexto);
         if (!Directory.Exists(contexto))
         {
-            throw new DirectoryNotFoundException($"Pasta '{contexto}' nao existe.");
+            throw new DirectoryNotFoundException("Pasta '" + contexto + "' nao existe.");
         }
 
-        saida ??= _ => { };
+        if (saida == null)
+        {
+            saida = _ => { };
+        }
+
         var miniDockerfile = arquivo ?? Path.Combine(contexto, ArquivoBuild.NomePadrao);
         var instrucoes = new List<InstrucaoBuild>();
 
-        if (arquivo is null && !File.Exists(miniDockerfile))
+        if (arquivo == null && !File.Exists(miniDockerfile))
         {
             saida("Sem MiniDockerfile: a pasta inteira vira a imagem.");
-            instrucoes.AddRange(ArquivoBuild.Implicito(contexto, detectarComando: comando is null));
+            instrucoes.AddRange(ArquivoBuild.Implicito(contexto, comando == null));
         }
         else
         {
             instrucoes.AddRange(ArquivoBuild.Ler(miniDockerfile));
         }
 
-        // --cmd e -e valem por cima do que a pasta ou o MiniDockerfile definirem.
-        foreach (var (chave, valor) in ambiente ?? new Dictionary<string, string>())
+        // --cmd e -e sobrescrevem o que o MiniDockerfile ou a pasta definirem.
+        if (ambiente != null)
         {
-            instrucoes.Add(new InstrucaoBuild("ENV", $"{chave}={valor}", 0));
+            foreach (var par in ambiente)
+            {
+                instrucoes.Add(new InstrucaoBuild("ENV", par.Key + "=" + par.Value, 0));
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(comando))
@@ -66,8 +73,8 @@ public class ServicoImagem : IServicoImagem
             instrucoes.Add(new InstrucaoBuild("CMD", comando, 0));
         }
 
-        var imagem = new Imagem { Repositorio = nomeRepositorio, Tag = tag };
-        var diretorioTemporario = Path.Combine(raizImagens, $".build-{Guid.NewGuid():N}");
+        var imagem = new Imagem { Repositorio = separada.Repositorio, Tag = separada.Tag };
+        var diretorioTemporario = Path.Combine(raizImagens, ".build-" + Guid.NewGuid().ToString("N"));
         var rootfs = Path.Combine(diretorioTemporario, PastaRootFs);
         Directory.CreateDirectory(rootfs);
 
@@ -76,7 +83,7 @@ public class ServicoImagem : IServicoImagem
             for (var passo = 0; passo < instrucoes.Count; passo++)
             {
                 var instrucao = instrucoes[passo];
-                saida($"Passo {passo + 1}/{instrucoes.Count} : {instrucao}");
+                saida("Passo " + (passo + 1) + "/" + instrucoes.Count + " : " + instrucao);
                 AplicarInstrucao(instrucao, imagem, contexto, rootfs, saida);
             }
 
@@ -89,34 +96,44 @@ public class ServicoImagem : IServicoImagem
         }
     }
 
-    public IReadOnlyList<Imagem> Listar() =>
-        repositorio.ObterTodas().OrderByDescending(i => i.CriadaEm).ToList();
+    public IReadOnlyList<Imagem> Listar()
+    {
+        return repositorio.ObterTodas().OrderByDescending(i => i.CriadaEm).ToList();
+    }
 
     public Imagem Obter(string referenciaOuId)
     {
-        if (referenciaOuId is Imagem.NomeScratch or $"{Imagem.NomeScratch}:latest")
+        if (referenciaOuId == Imagem.NomeScratch || referenciaOuId == Imagem.NomeScratch + ":latest")
         {
             return Imagem.Scratch;
         }
 
-        if (TentarNormalizar(referenciaOuId) is { } referencia
-            && repositorio.ObterPorReferencia(referencia) is { } porReferencia)
+        var referencia = TentarNormalizar(referenciaOuId);
+        if (referencia != null)
         {
-            return porReferencia;
+            var porReferencia = repositorio.ObterPorReferencia(referencia);
+            if (porReferencia != null)
+            {
+                return porReferencia;
+            }
         }
 
         var porId = repositorio.ObterTodas()
             .Where(i => i.Id.StartsWith(referenciaOuId, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        return porId.Count switch
+        if (porId.Count == 1)
         {
-            1 => porId[0],
-            0 => throw new InvalidOperationException(
-                $"Imagem '{referenciaOuId}' nao existe. Use 'minidocker build' ou 'minidocker load'."),
-            _ => throw new InvalidOperationException(
-                $"O prefixo '{referenciaOuId}' corresponde a mais de uma imagem.")
-        };
+            return porId[0];
+        }
+
+        if (porId.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "Imagem '" + referenciaOuId + "' nao existe. Use 'minidocker build' ou 'minidocker load'.");
+        }
+
+        throw new InvalidOperationException("O prefixo '" + referenciaOuId + "' corresponde a mais de uma imagem.");
     }
 
     public void Remover(string referenciaOuId)
@@ -133,19 +150,26 @@ public class ServicoImagem : IServicoImagem
 
     public Imagem Commit(Conteiner conteiner, string referencia)
     {
-        var (nomeRepositorio, tag) = ReferenciaImagem.Separar(referencia);
+        var separada = ReferenciaImagem.Separar(referencia);
         var origem = conteiner.Imagem == Imagem.NomeScratch ? null : TentarObter(conteiner.Imagem);
+
+        var historico = new List<string>();
+        if (origem != null)
+        {
+            historico.AddRange(origem.Historico);
+        }
+        historico.Add("COMMIT do container " + conteiner.Nome);
 
         var imagem = new Imagem
         {
-            Repositorio = nomeRepositorio,
-            Tag = tag,
+            Repositorio = separada.Repositorio,
+            Tag = separada.Tag,
             Comando = conteiner.Comando,
             Ambiente = new Dictionary<string, string>(conteiner.Ambiente),
-            Historico = [.. origem?.Historico ?? [], $"COMMIT do container {conteiner.Nome}"]
+            Historico = historico
         };
 
-        var diretorioTemporario = Path.Combine(raizImagens, $".commit-{Guid.NewGuid():N}");
+        var diretorioTemporario = Path.Combine(raizImagens, ".commit-" + Guid.NewGuid().ToString("N"));
         try
         {
             Workspace.CopiarDiretorio(conteiner.CaminhoRootFs, Path.Combine(diretorioTemporario, PastaRootFs));
@@ -171,42 +195,45 @@ public class ServicoImagem : IServicoImagem
             File.Delete(arquivoZip);
         }
 
-        using var zip = ZipFile.Open(arquivoZip, ZipArchiveMode.Create);
-        var metadados = zip.CreateEntry(EntradaMetadados);
-        using (var fluxo = metadados.Open())
+        using (var zip = ZipFile.Open(arquivoZip, ZipArchiveMode.Create))
         {
-            JsonSerializer.Serialize(fluxo, imagem, new JsonSerializerOptions { WriteIndented = true });
-        }
+            var metadados = zip.CreateEntry(EntradaMetadados);
+            using (var fluxo = metadados.Open())
+            {
+                JsonSerializer.Serialize(fluxo, imagem, new JsonSerializerOptions { WriteIndented = true });
+            }
 
-        // Entradas de diretório preservam pastas vazias, que o zip não guardaria.
-        foreach (var diretorio in Directory.EnumerateDirectories(imagem.CaminhoRootFs, "*", SearchOption.AllDirectories))
-        {
-            zip.CreateEntry(NomeEntrada(imagem.CaminhoRootFs, diretorio) + "/");
-        }
+            foreach (var diretorio in Directory.EnumerateDirectories(imagem.CaminhoRootFs, "*", SearchOption.AllDirectories))
+            {
+                zip.CreateEntry(NomeEntrada(imagem.CaminhoRootFs, diretorio) + "/");
+            }
 
-        foreach (var arquivo in Directory.EnumerateFiles(imagem.CaminhoRootFs, "*", SearchOption.AllDirectories))
-        {
-            zip.CreateEntryFromFile(arquivo, NomeEntrada(imagem.CaminhoRootFs, arquivo));
+            foreach (var arquivo in Directory.EnumerateFiles(imagem.CaminhoRootFs, "*", SearchOption.AllDirectories))
+            {
+                zip.CreateEntryFromFile(arquivo, NomeEntrada(imagem.CaminhoRootFs, arquivo));
+            }
         }
     }
 
     public Imagem Importar(string arquivoZip)
     {
-        var diretorioTemporario = Path.Combine(raizImagens, $".load-{Guid.NewGuid():N}");
+        var diretorioTemporario = Path.Combine(raizImagens, ".load-" + Guid.NewGuid().ToString("N"));
         try
         {
-            // ExtractToDirectory recusa entradas que tentem sair do destino
-            // (zip slip), então um zip malicioso não escreve fora do workspace.
             ZipFile.ExtractToDirectory(arquivoZip, diretorioTemporario);
 
             var caminhoMetadados = Path.Combine(diretorioTemporario, EntradaMetadados);
             if (!File.Exists(caminhoMetadados))
             {
-                throw new InvalidOperationException($"'{arquivoZip}' nao e uma imagem do MiniDocker.");
+                throw new InvalidOperationException("'" + arquivoZip + "' nao e uma imagem do MiniDocker.");
             }
 
-            var imagem = JsonSerializer.Deserialize<Imagem>(File.ReadAllText(caminhoMetadados))
-                ?? throw new InvalidOperationException("Metadados da imagem vazios.");
+            var imagem = JsonSerializer.Deserialize<Imagem>(File.ReadAllText(caminhoMetadados));
+            if (imagem == null)
+            {
+                throw new InvalidOperationException("Metadados da imagem vazios.");
+            }
+
             File.Delete(caminhoMetadados);
             ReferenciaImagem.Separar(imagem.Referencia);
             Directory.CreateDirectory(Path.Combine(diretorioTemporario, PastaRootFs));
@@ -237,16 +264,17 @@ public class ServicoImagem : IServicoImagem
                 break;
 
             case "COPY":
-                var (origemRelativa, destinoRelativo) = ArquivoBuild.SepararCopy(instrucao.Argumentos);
+                var copia = ArquivoBuild.SepararCopy(instrucao.Argumentos);
+                var ehDir = copia.Destino.EndsWith('/') || copia.Destino.EndsWith('\\');
                 Copiar(
-                    Workspace.CaminhoDentro(contexto, origemRelativa),
-                    Workspace.CaminhoDentro(rootfs, destinoRelativo),
-                    destinoEhDiretorio: destinoRelativo.EndsWith('/') || destinoRelativo.EndsWith('\\'));
+                    Workspace.CaminhoDentro(contexto, copia.Origem),
+                    Workspace.CaminhoDentro(rootfs, copia.Destino),
+                    ehDir);
                 break;
 
             case "ENV":
-                var (chave, valor) = ArquivoBuild.SepararEnv(instrucao.Argumentos);
-                imagem.Ambiente[chave] = valor;
+                var env = ArquivoBuild.SepararEnv(instrucao.Argumentos);
+                imagem.Ambiente[env.Chave] = env.Valor;
                 break;
 
             case "CMD":
@@ -261,25 +289,22 @@ public class ServicoImagem : IServicoImagem
         imagem.Historico.Add(instrucao.ToString());
     }
 
-    /// <summary>
-    /// O <c>RUN</c> roda num container temporário: o mesmo Job Object com as
-    /// mesmas restrições e o mesmo ambiente isolado, tendo o rootfs da imagem
-    /// em construção como diretório de trabalho. O que ele escrever ali vira
-    /// parte da imagem.
-    /// </summary>
+    // Executa o RUN dentro de um Job Object isolado e confinado ao rootfs em construcao.
     private static void ExecutarPassoRun(InstrucaoBuild instrucao, Imagem imagem, string rootfs, Action<string> saida)
     {
-        // Confinado como um container: só escreve no rootfs em construção.
         IntegridadeBaixa.RotularPasta(rootfs);
-        using var trabalho = new ObjetoTrabalho(LimitesRecursos.Nenhum, $@"Local\MiniDocker-build-{Guid.NewGuid():N}");
-        var resultado = ExecutorProcesso.Executar(
-            trabalho, instrucao.Argumentos, rootfs, imagem.Ambiente, linha => saida($" ---> {linha}"),
-            confinado: true);
-
-        if (resultado.CodigoSaida != 0)
+        using (var trabalho = new ObjetoTrabalho(LimitesRecursos.Nenhum, @"Local\MiniDocker-build-" + Guid.NewGuid().ToString("N")))
         {
-            throw new InvalidOperationException(
-                $"Linha {instrucao.Linha}: '{instrucao}' terminou com codigo {resultado.CodigoSaida}.");
+            var resultado = ExecutorProcesso.Executar(
+                trabalho, instrucao.Argumentos, rootfs, imagem.Ambiente,
+                linha => saida(" ---> " + linha),
+                true);
+
+            if (resultado.CodigoSaida != 0)
+            {
+                throw new InvalidOperationException(
+                    "Linha " + instrucao.Linha + ": '" + instrucao + "' terminou com codigo " + resultado.CodigoSaida + ".");
+            }
         }
     }
 
@@ -291,17 +316,16 @@ public class ServicoImagem : IServicoImagem
             if (!relativo.StartsWith("..") && !Path.IsPathRooted(relativo))
             {
                 throw new InvalidOperationException(
-                    $"COPY: '{origem}' contem a pasta do MiniDocker; copiar seria copiar a si mesmo. Use uma pasta so com os arquivos da imagem.");
+                    "COPY: '" + origem + "' contem a pasta do MiniDocker; copiar seria copiar a si mesmo. Use uma pasta so com os arquivos da imagem.");
             }
 
-            // Como no Docker: copia o conteúdo do diretório, não o diretório em si.
             Workspace.CopiarDiretorio(origem, destino);
             return;
         }
 
         if (!File.Exists(origem))
         {
-            throw new FileNotFoundException($"COPY: '{origem}' nao existe no contexto de build.");
+            throw new FileNotFoundException("COPY: '" + origem + "' nao existe no contexto de build.");
         }
 
         if (destinoEhDiretorio || Directory.Exists(destino))
@@ -310,15 +334,9 @@ public class ServicoImagem : IServicoImagem
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(destino)!);
-        File.Copy(origem, destino, overwrite: true);
+        File.Copy(origem, destino, true);
     }
 
-    /// <summary>
-    /// Move o diretório preparado para o lugar definitivo e grava o registro.
-    /// Uma imagem anterior com a mesma referência é substituída, e seus
-    /// arquivos apagados — os containers já criados dela não são afetados,
-    /// porque cada um tem a própria cópia do rootfs.
-    /// </summary>
     private Imagem Registrar(Imagem imagem, string diretorioPreparado)
     {
         var destino = Path.Combine(raizImagens, imagem.Id);
@@ -328,7 +346,8 @@ public class ServicoImagem : IServicoImagem
         imagem.CaminhoRootFs = Path.Combine(destino, PastaRootFs);
         imagem.TamanhoBytes = Workspace.TamanhoDiretorio(imagem.CaminhoRootFs);
 
-        if (repositorio.Salvar(imagem) is { } substituida)
+        var substituida = repositorio.Salvar(imagem);
+        if (substituida != null)
         {
             Workspace.ApagarDiretorio(Path.Combine(raizImagens, substituida.Id));
         }
@@ -360,6 +379,8 @@ public class ServicoImagem : IServicoImagem
         }
     }
 
-    private static string NomeEntrada(string raiz, string caminho) =>
-        $"{PastaRootFs}/{Path.GetRelativePath(raiz, caminho).Replace('\\', '/')}";
+    private static string NomeEntrada(string raiz, string caminho)
+    {
+        return PastaRootFs + "/" + Path.GetRelativePath(raiz, caminho).Replace('\\', '/');
+    }
 }

@@ -127,9 +127,41 @@ $ouvinte = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopbac
 $ouvinte.Start()
 Write-Host "[$(Hora)] $nome servindo $raiz em 127.0.0.1:$porta"
 
+$pendentes = [System.Collections.Generic.List[System.Net.Sockets.TcpClient]]::new()
+function Proximo-Cliente {
+    while ($true) {
+        $leitura = [System.Collections.ArrayList]::new()
+        [void]$leitura.Add($ouvinte.Server)
+        foreach ($p in $pendentes) { [void]$leitura.Add($p.Client) }
+
+        # Navegadores abrem conexoes especulativas sem enviar bytes de imediato;
+        # Select evita travar ReadLine em uma conexao ociosa enquanto outra espera.
+        [System.Net.Sockets.Socket]::Select($leitura, $null, $null, 500000)
+
+        while ($ouvinte.Pending()) {
+            if ($pendentes.Count -ge 32) {
+                $pendentes[0].Close()
+                $pendentes.RemoveAt(0)
+            }
+            $pendentes.Add($ouvinte.AcceptTcpClient())
+        }
+
+        for ($i = $pendentes.Count - 1; $i -ge 0; $i--) {
+            $c = $pendentes[$i]
+            if (-not $leitura.Contains($c.Client)) { continue }
+            $pendentes.RemoveAt($i)
+            if ($c.Available -gt 0) {
+                $c.ReceiveTimeout = 2000
+                return $c
+            }
+            $c.Close()
+        }
+    }
+}
+
 $sair = $false
 while (-not $sair) {
-    $cliente = $ouvinte.AcceptTcpClient()
+    $cliente = Proximo-Cliente
     try {
         $fluxo = $cliente.GetStream()
         $leitor = [System.IO.StreamReader]::new($fluxo, [System.Text.Encoding]::ASCII, $false, 4096, $true)
@@ -167,5 +199,6 @@ while (-not $sair) {
 }
 
 Write-Host "[$(Hora)] /quebrar pedido: saindo com codigo 1"
+foreach ($p in $pendentes) { $p.Close() }
 $ouvinte.Stop()
 exit 1

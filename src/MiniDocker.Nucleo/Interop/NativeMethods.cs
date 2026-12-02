@@ -3,20 +3,19 @@ using Microsoft.Win32.SafeHandles;
 
 namespace MiniDocker.Nucleo.Interop;
 
-/// <summary>
-/// Handle de um Job Object. Fechar o handle encerra os processos do grupo
-/// quando o limite <see cref="LimitFlags.KillOnJobClose"/> está ativo.
-/// </summary>
+// Handle de Job Object fechado automaticamente no Dispose.
 internal sealed class SafeJobHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
-    private SafeJobHandle() : base(ownsHandle: true)
+    private SafeJobHandle() : base(true)
     {
     }
 
-    protected override bool ReleaseHandle() => NativeMethods.CloseHandle(handle);
+    protected override bool ReleaseHandle()
+    {
+        return NativeMethods.CloseHandle(handle);
+    }
 }
 
-/// <summary>Classes de informação aceitas pela API de Job Objects.</summary>
 internal enum ClasseInformacaoTrabalho
 {
     ContabilidadeBasica = 1,
@@ -26,30 +25,20 @@ internal enum ClasseInformacaoTrabalho
     ControleTaxaCpu = 15
 }
 
-/// <summary>
-/// Restrições de interface que o Job Object impõe ao grupo. São o mecanismo de
-/// isolamento documentado mais forte da API: separam o container do host em
-/// recursos compartilhados do subsistema de janelas.
-/// </summary>
+// Restricoes de interface impostas pelo kernel ao grupo.
 [Flags]
 internal enum RestricoesUI : uint
 {
-    /// <summary>Não pode usar handles de janela de processos de fora do grupo.</summary>
     Handles = 0x00000001,
     LerAreaTransferencia = 0x00000002,
     EscreverAreaTransferencia = 0x00000004,
-    /// <summary>Não pode alterar parâmetros do sistema.</summary>
     ParametrosDoSistema = 0x00000008,
     ConfiguracoesDeVideo = 0x00000010,
-    /// <summary>Recebe uma tabela de atoms globais própria — um namespace privado.</summary>
     AtomsGlobais = 0x00000020,
-    /// <summary>Não pode criar nem trocar de desktop.</summary>
     Desktop = 0x00000040,
-    /// <summary>Não pode desligar nem reiniciar o Windows.</summary>
     DesligarWindows = 0x00000080
 }
 
-/// <summary>Sinalizadores de quais campos de limite estão em uso.</summary>
 [Flags]
 internal enum LimitFlags : uint
 {
@@ -59,7 +48,6 @@ internal enum LimitFlags : uint
     KillOnJobClose = 0x00002000
 }
 
-/// <summary>Sinalizadores do controle de taxa de CPU.</summary>
 [Flags]
 internal enum CpuRateFlags : uint
 {
@@ -84,10 +72,10 @@ internal struct JOBOBJECT_BASIC_LIMIT_INFORMATION
     public long PerProcessUserTimeLimit;
     public long PerJobUserTimeLimit;
     public uint LimitFlags;
-    public nuint MinimumWorkingSetSize;
-    public nuint MaximumWorkingSetSize;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
     public uint ActiveProcessLimit;
-    public nuint Affinity;
+    public UIntPtr Affinity;
     public uint PriorityClass;
     public uint SchedulingClass;
 }
@@ -97,17 +85,13 @@ internal struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 {
     public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
     public IO_COUNTERS IoInfo;
-    public nuint ProcessMemoryLimit;
-    public nuint JobMemoryLimit;
-    public nuint PeakProcessMemoryUsed;
-    public nuint PeakJobMemoryUsed;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
 }
 
-/// <summary>
-/// Contabilidade acumulada do grupo. Os tempos vêm em unidades de 100 ns e
-/// continuam válidos depois que os processos terminam, o que elimina a corrida
-/// de ler <c>Process.WorkingSet64</c> com o processo ainda vivo.
-/// </summary>
+// Tempos em unidades de 100 ns; continua valido apos o termino dos processos.
 [StructLayout(LayoutKind.Sequential)]
 internal struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
 {
@@ -121,14 +105,12 @@ internal struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
     public uint TotalTerminatedProcesses;
 }
 
-/// <summary>Restrições de interface aplicadas a todo o grupo.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct JOBOBJECT_BASIC_UI_RESTRICTIONS
 {
     public uint UIRestrictionsClass;
 }
 
-/// <summary>Liga o Job Object a uma porta de conclusão, onde o kernel posta os eventos do grupo.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT
 {
@@ -136,7 +118,7 @@ internal struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT
     public IntPtr CompletionPort;
 }
 
-/// <summary>União: o mesmo espaço guarda a taxa, o peso ou o par min/max.</summary>
+// Union da API Win32: CpuRate e Weight ocupam o mesmo offset.
 [StructLayout(LayoutKind.Explicit)]
 internal struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
 {
@@ -145,12 +127,7 @@ internal struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
     [FieldOffset(4)] public uint Weight;
 }
 
-/// <summary>
-/// Declarações P/Invoke da API de Job Objects do Windows. Um Job Object agrupa
-/// processos, aplica limites de recursos ao grupo inteiro, contabiliza o consumo
-/// e permite encerrar todos os processos de uma só vez. É o equivalente mais
-/// próximo, no Windows, dos cgroups do Linux.
-/// </summary>
+// Declaracoes P/Invoke para Job Objects e porta de conclusao (kernel32.dll).
 internal static class NativeMethods
 {
     private const string Kernel32 = "kernel32.dll";
@@ -158,11 +135,6 @@ internal static class NativeMethods
     [DllImport(Kernel32, CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern SafeJobHandle CreateJobObjectW(IntPtr atributos, string? nome);
 
-    /// <summary>
-    /// Abre um Job Object existente pelo nome. É o que permite a outro processo
-    /// — o <c>stop</c>, o <c>exec</c>, o <c>stats</c> — alcançar o grupo criado
-    /// pelo processo dono do container.
-    /// </summary>
     [DllImport(Kernel32, CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern SafeJobHandle OpenJobObjectW(
         uint acessoDesejado,
@@ -205,18 +177,10 @@ internal static class NativeMethods
         ref JOBOBJECT_ASSOCIATE_COMPLETION_PORT informacao,
         uint tamanho);
 
-    /// <summary>
-    /// Com <c>arquivo = INVALID_HANDLE_VALUE</c>, cria uma porta de conclusão
-    /// sem arquivo associado: uma fila de mensagens do kernel.
-    /// </summary>
     [DllImport(Kernel32, SetLastError = true)]
     internal static extern IntPtr CreateIoCompletionPort(
         IntPtr arquivo, IntPtr portaExistente, IntPtr chave, uint threadsConcorrentes);
 
-    /// <summary>
-    /// Bloqueia até o kernel postar uma mensagem. Para um Job Object, o
-    /// "número de bytes" é o tipo da mensagem e o "overlapped" é o PID.
-    /// </summary>
     [DllImport(Kernel32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetQueuedCompletionStatus(
@@ -260,19 +224,21 @@ internal static class NativeMethods
     internal static extern bool CloseHandle(IntPtr handle);
 }
 
-/// <summary>Handle genérico do kernel (processo, thread, token), fechado com <c>CloseHandle</c>.</summary>
 internal sealed class SafeKernelHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
-    private SafeKernelHandle() : base(ownsHandle: true)
+    private SafeKernelHandle() : base(true)
     {
     }
 
-    public SafeKernelHandle(IntPtr handle) : base(ownsHandle: true)
+    public SafeKernelHandle(IntPtr handle) : base(true)
     {
         SetHandle(handle);
     }
 
-    protected override bool ReleaseHandle() => NativeMethods.CloseHandle(handle);
+    protected override bool ReleaseHandle()
+    {
+        return NativeMethods.CloseHandle(handle);
+    }
 }
 
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -322,18 +288,13 @@ internal struct SID_AND_ATTRIBUTES
     public uint Attributes;
 }
 
-/// <summary>O rótulo de integridade de um token: um SID do tipo <c>S-1-16-*</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct TOKEN_MANDATORY_LABEL
 {
     public SID_AND_ATTRIBUTES Label;
 }
 
-/// <summary>
-/// Criação de processos e segurança: o que a classe <c>Process</c> do .NET
-/// esconde. Necessário para criar o processo suspenso (e só liberá-lo depois
-/// de dentro do Job Object) e com um token de integridade baixa.
-/// </summary>
+// Declaracoes P/Invoke para criar processos suspensos, pipes e tokens Low.
 internal static class NativeMetodosProcesso
 {
     private const string Kernel32 = "kernel32.dll";
@@ -373,11 +334,6 @@ internal static class NativeMetodosProcesso
         ref STARTUPINFO inicio,
         out PROCESS_INFORMATION informacao);
 
-    /// <summary>
-    /// Como <c>CreateProcess</c>, mas o processo nasce com o token informado.
-    /// Um usuário comum pode usar uma cópia do próprio token com integridade
-    /// rebaixada — é assim que o modo protegido dos navegadores funciona.
-    /// </summary>
     [DllImport(Advapi32, CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool CreateProcessAsUserW(
@@ -393,7 +349,6 @@ internal static class NativeMetodosProcesso
         ref STARTUPINFO inicio,
         out PROCESS_INFORMATION informacao);
 
-    /// <summary>Decrementa o contador de suspensão; em zero, o escalonador passa a executar a thread.</summary>
     [DllImport(Kernel32, SetLastError = true)]
     internal static extern uint ResumeThread(SafeKernelHandle thread);
 
@@ -469,7 +424,7 @@ internal static class NativeMetodosProcesso
         out IntPtr sacl,
         [MarshalAs(UnmanagedType.Bool)] out bool padrao);
 
-    /// <summary>Devolve o código de erro em vez de usar o último erro da thread.</summary>
+    // Retorna o codigo de erro direto (nao usa GetLastError).
     [DllImport(Advapi32, CharSet = CharSet.Unicode)]
     internal static extern uint SetNamedSecurityInfoW(
         string objeto, int tipo, uint informacao, IntPtr dono, IntPtr grupo, IntPtr dacl, IntPtr sacl);

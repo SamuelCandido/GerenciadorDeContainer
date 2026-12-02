@@ -99,7 +99,7 @@ public class EscalaEEventosTestes : IDisposable
         {
             Grupo = "worker",
             Ambiente = new Dictionary<string, string> { ["INTERVALO"] = "5" },
-            Volumes = ["fila:fila"],
+            Volumes = new[] { "fila:fila" },
             Reinicio = PoliticaReinicio.Interpretar("on-failure:3"),
             Limites = new LimitesRecursos { ProcessosMaximos = 10 }
         };
@@ -107,8 +107,8 @@ public class EscalaEEventosTestes : IDisposable
 
         var novas = servico.Escalar("worker", 3);
 
-        Assert.Equal(["worker-2", "worker-3"], novas.Select(c => c.Nome));
-        Assert.Equal(["worker-1", "worker-2", "worker-3"], servico.ListarGrupo("worker").Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-2", "worker-3" }, novas.Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-1", "worker-2", "worker-3" }, servico.ListarGrupo("worker").Select(c => c.Nome));
         var copia = servico.Obter("worker-3");
         Assert.Equal("processador.bat", copia.Comando);
         Assert.Equal("5", copia.Ambiente["INTERVALO"]);
@@ -117,10 +117,9 @@ public class EscalaEEventosTestes : IDisposable
         Assert.Equal(10, copia.Limites.ProcessosMaximos);
 
         Assert.Empty(servico.Escalar("worker", 1));
-        Assert.Equal(["worker-1"], servico.ListarGrupo("worker").Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-1" }, servico.ListarGrupo("worker").Select(c => c.Nome));
 
-        // Ao crescer de novo, a numeração segue a partir da maior réplica existente.
-        Assert.Equal(["worker-2"], servico.Escalar("worker", 2).Select(c => c.Nome));
+        Assert.Equal(new[] { "worker-2" }, servico.Escalar("worker", 2).Select(c => c.Nome));
     }
 
     [Fact]
@@ -137,7 +136,7 @@ public class EscalaEEventosTestes : IDisposable
 
         var historico = eventos.LerTodos();
 
-        Assert.Equal([TiposEvento.Criado, TiposEvento.Removido], historico.Select(e => e.Tipo));
+        Assert.Equal(new[] { TiposEvento.Criado, TiposEvento.Removido }, historico.Select(e => e.Tipo));
         Assert.All(historico, e => Assert.Equal("c1", e.Conteiner));
     }
 
@@ -198,7 +197,7 @@ public class EscalaEEventosTestes : IDisposable
 
         servico.Executar("worker-7", "scratch", "echo %HOSTNAME%", saida: saida.Add);
 
-        Assert.Equal(["worker-7"], saida);
+        Assert.Equal(new[] { "worker-7" }, saida);
     }
 
     public void Dispose()

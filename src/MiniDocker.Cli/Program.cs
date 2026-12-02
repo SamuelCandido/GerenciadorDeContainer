@@ -1,894 +1,1091 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MiniDocker.Nucleo.Compose;
 using MiniDocker.Nucleo.Modelos;
 using MiniDocker.Nucleo.Servicos;
 
-var servico = new ServicoConteiner();
-var imagens = new ServicoImagem();
-var volumes = new ServicoVolume();
+namespace MiniDocker.Cli;
 
-try
+internal class Program
 {
-	if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
-	{
-		ExibirAjuda();
-		return 0;
-	}
-
-	var resto = args[1..];
-	switch (args[0])
-	{
-		case "run":
-			return CriarOuExecutar(resto, executar: true);
-		case "create":
-			return CriarOuExecutar(resto, executar: false);
-		case "start":
-			return Iniciar(resto);
-		case "stop":
-			return ParaCada(resto, nome => servico.Parar(nome));
-		case "restart":
-			return ParaCada(resto, Reiniciar);
-		case "rm":
-			var remocao = LinhaComando.Analisar(resto, ["-f", "--force"], []);
-			var forcar = remocao.Tem("-f", "--force");
-			return ParaCada(remocao.Posicionais, nome => servico.Remover(nome, forcar));
-		case "ps":
-			return Listar(resto);
-		case "logs":
-			return Logs(resto);
-		case "exec":
-			return Exec(resto);
-		case "stats":
-			return Stats(resto);
-		case "inspect":
-			return Inspecionar(resto);
-		case "build":
-			return Build(resto);
-		case "images":
-			return ListarImagens(resto);
-		case "rmi":
-			return ParaCada(resto, nome => imagens.Remover(nome));
-		case "commit":
-			return Commit(resto);
-		case "save":
-			return Salvar(resto);
-		case "load":
-			return Carregar(resto);
-		case "volume":
-			return Volume(resto);
-		case "scale":
-			return Escalar(resto);
-		case "events":
-			return Eventos(resto);
-		case "port":
-			return Portas(resto);
-		case "compose":
-			return Compose(resto);
-		case "__shim":
-			return Shim(resto);
-		default:
-			Console.Error.WriteLine($"Comando desconhecido: '{args[0]}'.");
-			ExibirAjuda();
-			return 1;
-	}
-}
-catch (Exception excecao)
-{
-	Console.Error.WriteLine($"Erro: {excecao.Message}");
-	return 1;
-}
-
-int CriarOuExecutar(string[] argumentos, bool executar)
-{
-	string[] flags = executar
-		? ["-d", "--detach", "--rm", "-i", "-t", "-it", "--privileged"]
-		: ["--rm", "--privileged"];
-	var linha = LinhaComando.Analisar(argumentos, flags,
-		["--name", "-e", "--env", "-m", "--memory", "--cpus", "--pids-limit", "-v", "--volume",
-			"--restart", "--replicas", "-p", "--publish"],
-		pararNoPosicional: true);
-
-	if (linha.Posicionais.Count == 0)
-	{
-		throw new ArgumentException("Informe a imagem. Ex.: minidocker run scratch echo ola");
-	}
-
-	var desanexado = linha.Tem("-d", "--detach");
-	var interativo = linha.Tem("-i", "-t", "-it");
-	if (desanexado && interativo)
-	{
-		throw new ArgumentException("As opcoes -d e -it nao podem ser usadas juntas.");
-	}
-
-	var opcoes = new OpcoesConteiner
-	{
-		Limites = LerLimites(linha),
-		Ambiente = LerAmbiente(linha),
-		RemoverAoFinalizar = linha.Tem("--rm"),
-		Volumes = linha.Valores("-v", "--volume").ToList(),
-		Portas = linha.Valores("-p", "--publish").ToList(),
-		Privilegiado = linha.Tem("--privileged"),
-		Reinicio = linha.Valor("--restart") is { } reinicio ? PoliticaReinicio.Interpretar(reinicio) : PoliticaReinicio.Nunca
-	};
-	var comando = linha.Posicionais.Count > 1 ? string.Join(' ', linha.Posicionais.Skip(1)) : null;
-
-	if (linha.Valor("--replicas") is { } textoReplicas)
-	{
-		if (executar && !desanexado)
-		{
-			throw new ArgumentException("--replicas roda em segundo plano: use run -d --replicas N.");
-		}
-
-		return CriarReplicas(linha, opcoes, comando, textoReplicas, iniciar: executar);
-	}
-
-	var conteiner = servico.Criar(linha.Valor("--name"), linha.Posicionais[0], comando, opcoes);
-
-	if (!executar)
-	{
-		Console.WriteLine(conteiner.Id);
-		return 0;
-	}
-
-	if (desanexado)
-	{
-		IniciarEmSegundoPlano(conteiner);
-		Console.WriteLine(conteiner.Id);
-		return 0;
-	}
-
-	return IniciarAnexado(conteiner.Nome, interativo);
-}
-
-// --replicas N: N containers iguais, GRUPO-1..GRUPO-N, todos em segundo plano.
-int CriarReplicas(LinhaComando linha, OpcoesConteiner opcoes, string? comando, string texto, bool iniciar)
-{
-	var grupo = linha.Valor("--name")
-		?? throw new ArgumentException("Com --replicas, informe o nome do grupo com --name.");
-	if (!int.TryParse(texto, out var quantidade) || quantidade < 1)
-	{
-		throw new ArgumentException($"--replicas invalido: '{texto}'.");
-	}
-
-	ServicoConteiner.ValidarPortasDoGrupo(opcoes.Portas.Select(MapeamentoPorta.Interpretar), quantidade);
-
-	if (servico.ListarGrupo(grupo).Count > 0)
-	{
-		throw new InvalidOperationException($"O grupo '{grupo}' ja existe. Use: minidocker scale {grupo}={quantidade}");
-	}
-
-	var replicas = new List<Conteiner>();
-	for (var indice = 1; indice <= quantidade; indice++)
-	{
-		replicas.Add(servico.Criar(ServicoConteiner.NomeReplica(grupo, indice), linha.Posicionais[0], comando,
-			opcoes with { Grupo = grupo }));
-	}
-
-	foreach (var replica in replicas)
-	{
-		if (iniciar)
-		{
-			IniciarEmSegundoPlano(replica);
-		}
-
-		Console.WriteLine(replica.Nome);
-	}
-
-	return 0;
-}
-
-int Escalar(string[] argumentos)
-{
-	if (argumentos.Length == 0)
-	{
-		throw new ArgumentException("Uso: minidocker scale GRUPO=N [GRUPO=N...]");
-	}
-
-	foreach (var pedido in argumentos)
-	{
-		var igual = pedido.IndexOf('=');
-		if (igual <= 0 || !int.TryParse(pedido[(igual + 1)..], out var quantidade))
-		{
-			throw new ArgumentException($"Uso: minidocker scale GRUPO=N (recebido '{pedido}').");
-		}
-
-		var grupo = pedido[..igual];
-		var antes = servico.ListarGrupo(grupo).Select(c => c.Nome).ToHashSet();
-		var novas = servico.Escalar(grupo, quantidade);
-
-		foreach (var removida in antes.Except(servico.ListarGrupo(grupo).Select(c => c.Nome)))
-		{
-			Console.WriteLine($"- {removida} removida");
-		}
-
-		// Sobe as novas e também as que estavam paradas: o grupo fica com N rodando.
-		foreach (var replica in servico.ListarGrupo(grupo).Where(c => c.Estado != EstadoConteiner.Executando))
-		{
-			IniciarEmSegundoPlano(replica);
-			Console.WriteLine(novas.Any(n => n.Nome == replica.Nome) ? $"+ {replica.Nome} criada" : $"> {replica.Nome} iniciada");
-		}
-
-		Console.WriteLine($"{grupo}: {servico.ListarGrupo(grupo).Count} replica(s)");
-	}
-
-	return 0;
-}
-
-int Eventos(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-f", "--follow", "--erros"], []);
-	var filtro = linha.Posicionais.ToHashSet();
-	var soErros = linha.Tem("--erros");
-	var registro = new RegistroEventos();
-
-	void Imprimir(Evento evento)
-	{
-		if ((filtro.Count == 0 || filtro.Contains(evento.Conteiner)) && (!soErros || evento.EhErro))
-		{
-			Console.WriteLine(evento.EhErro ? $"{evento}  <<<" : evento.ToString());
-		}
-	}
-
-	var posicao = registro.Ler(0, Imprimir);
-	if (!linha.Tem("-f", "--follow"))
-	{
-		return 0;
-	}
-
-	using var cancelamento = new CancellationTokenSource();
-	Console.CancelKeyPress += (_, evento) =>
-	{
-		evento.Cancel = true;
-		cancelamento.Cancel();
-	};
-
-	while (!cancelamento.Token.WaitHandle.WaitOne(300))
-	{
-		posicao = registro.Ler(posicao, Imprimir);
-	}
-
-	return 0;
-}
-
-int Iniciar(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-a", "--attach"], []);
-	if (linha.Tem("-a", "--attach"))
-	{
-		if (linha.Posicionais.Count != 1)
-		{
-			throw new ArgumentException("start -a aceita um unico container.");
-		}
-
-		return IniciarAnexado(linha.Posicionais[0], interativo: false);
-	}
-
-	return ParaCada(linha.Posicionais, nome => IniciarEmSegundoPlano(servico.Obter(nome)));
-}
-
-void Reiniciar(string nome)
-{
-	if (servico.Obter(nome).Estado == EstadoConteiner.Executando)
-	{
-		servico.Parar(nome);
-	}
-
-	IniciarEmSegundoPlano(servico.Obter(nome));
-}
-
-// O CLI vira o dono do container: segura o Job Object e repassa a saída.
-// Ctrl+C aqui equivale a um stop, como no docker run sem -d.
-int IniciarAnexado(string nome, bool interativo)
-{
-	Console.CancelKeyPress += (_, evento) =>
-	{
-		evento.Cancel = true;
-		if (!interativo)
-		{
-			ThreadPool.QueueUserWorkItem(_ =>
-			{
-				try
-				{
-					servico.Parar(nome);
-				}
-				catch (Exception)
-				{
-					// O container pode ter terminado sozinho nesse meio-tempo.
-				}
-			});
-		}
-	};
-
-	var conteiner = servico.Iniciar(nome, Console.WriteLine, interativo);
-	return conteiner.CodigoSaida ?? 1;
-}
-
-// O papel do containerd-shim do Docker: um processo em segundo plano que é
-// dono do Job Object, grava o log e registra o fim. O CLI pode sair logo em
-// seguida sem levar o container junto.
-void IniciarEmSegundoPlano(Conteiner conteiner)
-{
-	if (conteiner.Estado == EstadoConteiner.Executando)
-	{
-		throw new InvalidOperationException($"O container '{conteiner.Nome}' ja esta em execucao.");
-	}
-
-	var informacoes = new ProcessStartInfo
-	{
-		FileName = Environment.ProcessPath!,
-		UseShellExecute = false,
-		CreateNoWindow = true,
-		// Sem redirecionar, o shim herdaria o stdout deste processo e um
-		// "minidocker run -d ... | more" esperaria o container terminar.
-		RedirectStandardInput = true,
-		RedirectStandardOutput = true,
-		RedirectStandardError = true
-	};
-	if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet")
-	{
-		informacoes.ArgumentList.Add(typeof(Program).Assembly.Location);
-	}
-	informacoes.ArgumentList.Add("__shim");
-	informacoes.ArgumentList.Add(conteiner.Nome);
-
-	using var shim = Process.Start(informacoes)!;
-	shim.StandardInput.Close();
-	shim.StandardOutput.Close();
-	shim.StandardError.Close();
-
-	// Espera o shim registrar o início, para que um "ps" logo em seguida já
-	// mostre o container em execução e erros de início apareçam aqui.
-	var anterior = conteiner.IniciadoEm;
-	var limite = DateTime.UtcNow.AddSeconds(10);
-	while (DateTime.UtcNow < limite)
-	{
-		if (Iniciou(conteiner.Nome, anterior))
-		{
-			return;
-		}
-
-		if (shim.HasExited)
-		{
-			if (Iniciou(conteiner.Nome, anterior))
-			{
-				return;
-			}
-
-			throw new InvalidOperationException(
-				$"Falha ao iniciar '{conteiner.Nome}'. Veja: minidocker logs {conteiner.Nome}");
-		}
-
-		Thread.Sleep(50);
-	}
-
-	throw new TimeoutException($"O container '{conteiner.Nome}' demorou demais para iniciar.");
-}
-
-bool Iniciou(string nome, DateTime? inicioAnterior)
-{
-	try
-	{
-		return servico.Obter(nome).IniciadoEm != inicioAnterior;
-	}
-	catch (InvalidOperationException)
-	{
-		// Com --rm, o container pode ter rodado e sido removido antes da checagem.
-		return true;
-	}
-}
-
-int Shim(string[] argumentos)
-{
-	var conteiner = servico.Iniciar(argumentos[0]);
-	return conteiner.CodigoSaida ?? 1;
-}
-
-int Listar(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-a", "--all", "-q", "--quiet"], []);
-	var conteineres = servico.Listar()
-		.Where(c => linha.Tem("-a", "--all") || c.Estado == EstadoConteiner.Executando)
-		.OrderByDescending(c => c.CriadoEm)
-		.ToList();
-
-	if (linha.Tem("-q", "--quiet"))
-	{
-		conteineres.ForEach(c => Console.WriteLine(c.Id));
-		return 0;
-	}
-
-	ImprimirConteineres(conteineres);
-	return 0;
-}
-
-int Logs(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-f", "--follow", "-t", "--timestamps"], []);
-	if (linha.Posicionais.Count == 0)
-	{
-		throw new ArgumentException("Uso: minidocker logs [-f] [-t] CONTAINER|GRUPO...");
-	}
-
-	// Um nome que nao e container pode ser um grupo de replicas: entram todas.
-	var nomes = new List<string>();
-	foreach (var nome in linha.Posicionais)
-	{
-		try
-		{
-			nomes.Add(servico.Obter(nome).Nome);
-		}
-		catch (InvalidOperationException) when (servico.ListarGrupo(nome) is { Count: > 0 } grupo)
-		{
-			nomes.AddRange(grupo.Select(c => c.Nome));
-		}
-	}
-
-	MostrarLogs(nomes, linha.Tem("-f", "--follow"), linha.Tem("-t", "--timestamps"));
-	return 0;
-}
-
-// Com mais de um container, cada linha ganha o nome de quem a escreveu, numa
-// cor por container, como o docker compose logs.
-void MostrarLogs(IReadOnlyList<string> nomes, bool seguir, bool horario)
-{
-	using var cancelamento = new CancellationTokenSource();
-	Console.CancelKeyPress += (_, evento) =>
-	{
-		evento.Cancel = true;
-		cancelamento.Cancel();
-	};
-
-	ConsoleColor[] cores = [ConsoleColor.Cyan, ConsoleColor.Yellow, ConsoleColor.Green, ConsoleColor.Magenta, ConsoleColor.Blue, ConsoleColor.Red];
-	var largura = nomes.Max(n => n.Length);
-	var varios = nomes.Count > 1;
-
-	servico.LerLogs(nomes, seguir, linhaLog =>
-	{
-		var momento = horario && linhaLog.Momento is { } m ? $"{m.ToLocalTime():HH:mm:ss.fff} " : "";
-		if (varios)
-		{
-			Console.ForegroundColor = cores[IndiceDe(nomes, linhaLog.Conteiner) % cores.Length];
-			Console.Write($"{linhaLog.Conteiner.PadRight(largura)} | ");
-			Console.ResetColor();
-		}
-
-		Console.WriteLine(momento + linhaLog.Texto);
-	}, cancelamento.Token);
-}
-
-static int IndiceDe(IReadOnlyList<string> lista, string item)
-{
-	for (var i = 0; i < lista.Count; i++)
-	{
-		if (lista[i] == item)
-		{
-			return i;
-		}
-	}
-
-	return 0;
-}
-
-int Portas(string[] argumentos)
-{
-	if (argumentos.Length != 1)
-	{
-		throw new ArgumentException("Uso: minidocker port CONTAINER");
-	}
-
-	var conteiner = servico.Obter(argumentos[0]);
-	if (conteiner.Estado != EstadoConteiner.Executando)
-	{
-		throw new InvalidOperationException($"O container '{conteiner.Nome}' nao esta em execucao.");
-	}
-
-	foreach (var porta in conteiner.Portas)
-	{
-		Console.WriteLine($"{porta.PortaContainer}/tcp -> {porta.Ip}:{porta.PortaHostAtual}   (interna {porta.PortaInterna})");
-	}
-
-	return 0;
-}
-
-int Compose(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-f", "--follow", "-t", "--timestamps"], ["--file", "-F"]);
-	var arquivo = linha.Valor("--file", "-F") ?? MiniDocker.Nucleo.Compose.ArquivoCompose.NomePadrao;
-	var subcomando = linha.Posicionais.Count > 0 ? linha.Posicionais[0] : "";
-	var definicao = MiniDocker.Nucleo.Compose.ArquivoCompose.Ler(arquivo);
-	var compose = new MiniDocker.Nucleo.Compose.ServicoCompose(servico, imagens);
-
-	switch (subcomando)
-	{
-		case "up":
-			Console.WriteLine($"Projeto {definicao.Projeto}: {string.Join(" -> ", definicao.Servicos.Select(s => s.Nome))}");
-			foreach (var conteiner in compose.Subir(definicao, Console.WriteLine))
-			{
-				if (servico.Obter(conteiner.Nome).Estado != EstadoConteiner.Executando)
-				{
-					IniciarEmSegundoPlano(servico.Obter(conteiner.Nome));
-					Console.WriteLine($"[{conteiner.Grupo}] {conteiner.Nome} iniciado");
-				}
-			}
-
-			ImprimirConteineres(compose.ListarProjeto(definicao.Projeto));
-			return 0;
-
-		case "down":
-			foreach (var nome in compose.Derrubar(definicao.Projeto))
-			{
-				Console.WriteLine($"{nome} removido");
-			}
-
-			Console.WriteLine("Volumes e imagens foram mantidos.");
-			return 0;
-
-		case "ps":
-			ImprimirConteineres(compose.ListarProjeto(definicao.Projeto));
-			return 0;
-
-		case "logs":
-			var nomes = compose.ListarProjeto(definicao.Projeto).Select(c => c.Nome).ToList();
-			if (linha.Posicionais.Count > 1)
-			{
-				var servicos = linha.Posicionais.Skip(1).ToHashSet();
-				nomes = compose.ListarProjeto(definicao.Projeto)
-					.Where(c => c.Grupo is not null && servicos.Contains(c.Grupo)).Select(c => c.Nome).ToList();
-			}
-
-			if (nomes.Count == 0)
-			{
-				throw new InvalidOperationException($"O projeto '{definicao.Projeto}' nao tem containers. Use: minidocker compose up");
-			}
-
-			MostrarLogs(nomes, linha.Tem("-f", "--follow"), linha.Tem("-t", "--timestamps"));
-			return 0;
-
-		case "config":
-			Console.WriteLine($"projeto: {definicao.Projeto}  (pasta {definicao.Diretorio})");
-			foreach (var s in definicao.Servicos)
-			{
-				Console.WriteLine($"[{s.Nome}] imagem={s.Imagem} replicas={s.Replicas}"
-					+ (s.Build is { } b ? $" build={b}" : "")
-					+ (s.Portas.Count > 0 ? $" portas={string.Join(",", s.Portas)}" : "")
-					+ (s.Volumes.Count > 0 ? $" volumes={string.Join(",", s.Volumes)}" : "")
-					+ (s.DependeDe.Count > 0 ? $" depende={string.Join(",", s.DependeDe)}" : ""));
-			}
-
-			return 0;
-
-		default:
-			throw new ArgumentException("Uso: minidocker compose [--file ARQUIVO] up | down | ps | logs [-f] [SERVICO...] | config");
-	}
-}
-
-int Exec(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-i", "-t", "-it"], [], pararNoPosicional: true);
-	if (linha.Posicionais.Count < 2)
-	{
-		throw new ArgumentException("Uso: minidocker exec CONTAINER COMANDO");
-	}
-
-	// O Ctrl+C chega também ao processo do exec, que divide o console com o CLI;
-	// o CLI só ignora e espera ele terminar.
-	Console.CancelKeyPress += (_, evento) => evento.Cancel = true;
-	return servico.ExecutarNoConteiner(linha.Posicionais[0], string.Join(' ', linha.Posicionais.Skip(1)));
-}
-
-int Stats(string[] argumentos)
-{
-	var nomes = argumentos.Length > 0
-		? argumentos.ToList()
-		: servico.Listar().Where(c => c.Estado == EstadoConteiner.Executando).Select(c => c.Nome).ToList();
-
-	// O Job Object dá o tempo de CPU acumulado; o percentual sai de duas
-	// leituras separadas por um intervalo, como faz o docker stats.
-	var intervalo = TimeSpan.FromMilliseconds(500);
-	var antes = nomes.ToDictionary(n => n, n => TentarEstatisticas(n));
-	Thread.Sleep(intervalo);
-
-	var linhas = new List<string[]>();
-	foreach (var nome in nomes)
-	{
-		if (antes[nome] is not { } primeira || TentarEstatisticas(nome) is not { } segunda)
-		{
-			continue;
-		}
-
-		var conteiner = servico.Obter(nome);
-		var cpu = (segunda.TempoCpuMs - primeira.TempoCpuMs) / intervalo.TotalMilliseconds * 100;
-		var limiteMemoria = conteiner.Limites.MemoriaMaximaBytes is { } m ? FormatarBytes(m) : "-";
-		var limiteProcessos = conteiner.Limites.ProcessosMaximos?.ToString() ?? "-";
-
-		linhas.Add([
-			conteiner.Id, conteiner.Nome, $"{cpu:F1}%",
-			$"{FormatarBytes(segunda.PicoMemoriaBytes)} / {limiteMemoria}",
-			$"{segunda.ProcessosAtivos} / {limiteProcessos}",
-			segunda.TotalProcessos.ToString()
-		]);
-	}
-
-	ImprimirTabela(["CONTAINER ID", "NOME", "CPU %", "MEM PICO / LIMITE", "PROCS / LIMITE", "PROCS CRIADOS"], linhas);
-	return 0;
-}
-
-ContabilidadeTrabalho? TentarEstatisticas(string nome)
-{
-	try
-	{
-		return servico.Estatisticas(nome);
-	}
-	catch (InvalidOperationException)
-	{
-		return null;
-	}
-}
-
-int Inspecionar(string[] argumentos)
-{
-	if (argumentos.Length == 0)
-	{
-		throw new ArgumentException("Uso: minidocker inspect CONTAINER|IMAGEM...");
-	}
-
-	var objetos = new List<object>();
-	foreach (var nome in argumentos)
-	{
-		try
-		{
-			objetos.Add(servico.Obter(nome));
-		}
-		catch (InvalidOperationException)
-		{
-			objetos.Add(imagens.Obter(nome));
-		}
-	}
-
-	var opcoes = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
-	Console.WriteLine(JsonSerializer.Serialize(objetos, opcoes));
-	return 0;
-}
-
-int Build(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, [], ["-t", "--tag", "-f", "--file", "--cmd", "-e", "--env"]);
-	var referencia = linha.Valor("-t", "--tag")
-		?? throw new ArgumentException("Informe o nome da imagem com -t. Ex.: minidocker build -t app PASTA");
-	var contexto = linha.Posicionais.Count > 0 ? linha.Posicionais[0] : ".";
-
-	var imagem = imagens.Construir(contexto, referencia, linha.Valor("-f", "--file"), Console.WriteLine,
-		linha.Valor("--cmd"), LerAmbiente(linha));
-	Console.WriteLine($"Imagem {imagem.Id} construida como {imagem.Referencia}");
-	Console.WriteLine(imagem.Comando is { } cmd
-		? $"Comando padrao: {cmd}"
-		: $"Aviso: a imagem nao tem comando padrao. Informe no run (minidocker run {imagem.Repositorio} COMANDO) ou use --cmd no build.");
-	return 0;
-}
-
-int Volume(string[] argumentos)
-{
-	var subcomando = argumentos.Length > 0 ? argumentos[0] : "ls";
-	var resto = argumentos.Length > 0 ? argumentos[1..] : [];
-
-	switch (subcomando)
-	{
-		case "ls":
-			ImprimirTabela(
-				["VOLUME", "TAMANHO", "USADO POR", "CAMINHO"],
-				volumes.Listar().Select(v => new[]
-				{
-					v.Nome, FormatarBytes(v.TamanhoBytes),
-					v.Conteineres.Count > 0 ? string.Join(",", v.Conteineres) : "-", v.Caminho
-				}));
-			return 0;
-		case "create":
-			return ParaCada(resto, nome => volumes.Criar(nome));
-		case "rm":
-			return ParaCada(resto, volumes.Remover);
-		case "inspect":
-			var opcoes = new JsonSerializerOptions { WriteIndented = true };
-			Console.WriteLine(JsonSerializer.Serialize(resto.Select(volumes.Obter).ToList(), opcoes));
-			return 0;
-		default:
-			throw new ArgumentException($"Uso: minidocker volume ls | create NOME | rm NOME | inspect NOME");
-	}
-}
-
-int ListarImagens(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, ["-q", "--quiet"], []);
-	var lista = imagens.Listar();
-
-	if (linha.Tem("-q", "--quiet"))
-	{
-		foreach (var imagem in lista)
-		{
-			Console.WriteLine(imagem.Id);
-		}
-
-		return 0;
-	}
-
-	ImprimirTabela(
-		["REPOSITORIO", "TAG", "IMAGE ID", "COMANDO", "CRIADA", "TAMANHO"],
-		lista.Select(i => new[]
-		{
-			i.Repositorio, i.Tag, i.Id, i.Comando is { } c ? $"\"{Truncar(c, 24)}\"" : "-",
-			$"ha {Decorrido(i.CriadaEm)}", FormatarBytes(i.TamanhoBytes)
-		}));
-	return 0;
-}
-
-int Commit(string[] argumentos)
-{
-	if (argumentos.Length != 2)
-	{
-		throw new ArgumentException("Uso: minidocker commit CONTAINER IMAGEM[:TAG]");
-	}
-
-	var imagem = imagens.Commit(servico.Obter(argumentos[0]), argumentos[1]);
-	Console.WriteLine(imagem.Id);
-	return 0;
-}
-
-int Salvar(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, [], ["-o", "--output"]);
-	var arquivo = linha.Valor("-o", "--output")
-		?? throw new ArgumentException("Uso: minidocker save -o ARQUIVO.zip IMAGEM");
-	if (linha.Posicionais.Count != 1)
-	{
-		throw new ArgumentException("Uso: minidocker save -o ARQUIVO.zip IMAGEM");
-	}
-
-	imagens.Exportar(linha.Posicionais[0], arquivo);
-	return 0;
-}
-
-int Carregar(string[] argumentos)
-{
-	var linha = LinhaComando.Analisar(argumentos, [], ["-i", "--input"]);
-	var arquivo = linha.Valor("-i", "--input")
-		?? throw new ArgumentException("Uso: minidocker load -i ARQUIVO.zip");
-
-	var imagem = imagens.Importar(arquivo);
-	Console.WriteLine($"Imagem carregada: {imagem.Referencia} ({imagem.Id})");
-	return 0;
-}
-
-// Aplica a ação a cada nome, como o Docker: um erro não impede os demais,
-// mas faz o comando terminar com código 1.
-static int ParaCada(IEnumerable<string> nomes, Action<string> acao)
-{
-	var lista = nomes.ToList();
-	if (lista.Count == 0)
-	{
-		throw new ArgumentException("Informe ao menos um nome.");
-	}
-
-	var codigo = 0;
-	foreach (var nome in lista)
-	{
-		try
-		{
-			acao(nome);
-			Console.WriteLine(nome);
-		}
-		catch (Exception excecao)
-		{
-			Console.Error.WriteLine($"Erro: {excecao.Message}");
-			codigo = 1;
-		}
-	}
-
-	return codigo;
-}
-
-static LimitesRecursos LerLimites(LinhaComando linha)
-{
-	return new LimitesRecursos
-	{
-		MemoriaMaximaBytes = linha.Valor("-m", "--memory") is { } memoria ? Unidades.LerBytes(memoria) : null,
-		PercentualMaximoCpu = linha.Valor("--cpus") is { } cpus ? Unidades.LerPercentualCpu(cpus) : null,
-		ProcessosMaximos = linha.Valor("--pids-limit") is { } processos ? Unidades.LerInteiro(processos, "--pids-limit") : null
-	};
-}
-
-// "-e CHAVE=valor" define; "-e CHAVE" copia o valor do host, como no Docker.
-// É a única forma de uma variável do host entrar no container: explicitamente.
-static Dictionary<string, string> LerAmbiente(LinhaComando linha)
-{
-	var ambiente = new Dictionary<string, string>();
-	foreach (var definicao in linha.Valores("-e", "--env"))
-	{
-		var igual = definicao.IndexOf('=');
-		if (igual > 0)
-		{
-			ambiente[definicao[..igual]] = definicao[(igual + 1)..];
-		}
-		else if (Environment.GetEnvironmentVariable(definicao) is { } valor)
-		{
-			ambiente[definicao] = valor;
-		}
-	}
-
-	return ambiente;
-}
-
-static void ImprimirConteineres(IEnumerable<Conteiner> conteineres)
-{
-	ImprimirTabela(
-		["CONTAINER ID", "IMAGEM", "COMANDO", "CRIADO", "STATUS", "PORTAS", "NOME"],
-		conteineres.Select(c => new[]
-		{
-			c.Id, c.Imagem, $"\"{Truncar(c.Comando, 24)}\"", $"ha {Decorrido(c.CriadoEm)}", Status(c),
-			c.Estado == EstadoConteiner.Executando && c.Portas.Count > 0
-				? string.Join(", ", c.Portas.Select(p => p.Descrever())) : "",
-			c.Nome
-		}));
-}
-
-static string Status(Conteiner conteiner) => conteiner.Estado switch
-{
-	EstadoConteiner.Executando when conteiner.Reinicios > 0 =>
-		$"Executando ha {Decorrido(conteiner.IniciadoEm)}, {conteiner.Reinicios} reinicio(s) - ultimo: {conteiner.MotivoTermino}",
-	EstadoConteiner.Executando => $"Executando ha {Decorrido(conteiner.IniciadoEm)}",
-	EstadoConteiner.Criado => "Criado",
-	EstadoConteiner.Parado => $"Parado ({conteiner.CodigoSaida?.ToString() ?? "?"}) ha {Decorrido(conteiner.FinalizadoEm)}",
-	_ when conteiner.MotivoTermino is { } motivo =>
-		$"{conteiner.Estado} ({conteiner.CodigoSaida?.ToString() ?? "?"}: {motivo}) ha {Decorrido(conteiner.FinalizadoEm)}",
-	_ => $"{conteiner.Estado} ({conteiner.CodigoSaida?.ToString() ?? "?"}) ha {Decorrido(conteiner.FinalizadoEm)}"
-};
-
-static string Decorrido(DateTime? instante)
-{
-	if (instante is null)
-	{
-		return "?";
-	}
-
-	var tempo = DateTime.UtcNow - instante.Value;
-	return tempo.TotalSeconds < 60 ? $"{(int)tempo.TotalSeconds} s"
-		: tempo.TotalMinutes < 60 ? $"{(int)tempo.TotalMinutes} min"
-		: tempo.TotalHours < 24 ? $"{(int)tempo.TotalHours} h"
-		: $"{(int)tempo.TotalDays} dias";
-}
-
-static string FormatarBytes(long bytes)
-{
-	string[] unidades = ["B", "KB", "MB", "GB"];
-	double valor = bytes;
-	var indice = 0;
-	while (valor >= 1024 && indice < unidades.Length - 1)
-	{
-		valor /= 1024;
-		indice++;
-	}
-
-	return indice == 0 ? $"{bytes} B" : $"{valor:F1} {unidades[indice]}";
-}
-
-static string Truncar(string texto, int tamanho) =>
-	texto.Length <= tamanho ? texto : texto[..(tamanho - 1)] + "…";
-
-static void ImprimirTabela(string[] cabecalho, IEnumerable<string[]> linhas)
-{
-	var todas = linhas.Prepend(cabecalho).ToList();
-	var larguras = cabecalho.Select((_, coluna) => todas.Max(l => l[coluna].Length)).ToArray();
-
-	foreach (var linha in todas)
-	{
-		Console.WriteLine(string.Join("   ", linha.Select((celula, coluna) =>
-			coluna == linha.Length - 1 ? celula : celula.PadRight(larguras[coluna]))));
-	}
-}
-
-static void ExibirAjuda()
-{
-	Console.WriteLine("""
+    private static readonly ServicoConteiner Servico = new ServicoConteiner();
+    private static readonly ServicoImagem Imagens = new ServicoImagem();
+    private static readonly ServicoVolume Volumes = new ServicoVolume();
+
+    private static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Length == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h")
+            {
+                ExibirAjuda();
+                return 0;
+            }
+
+            var resto = args.Skip(1).ToArray();
+            switch (args[0])
+            {
+                case "run":
+                    return CriarOuExecutar(resto, true);
+                case "create":
+                    return CriarOuExecutar(resto, false);
+                case "start":
+                    return Iniciar(resto);
+                case "stop":
+                    return ParaCada(resto, nome => Servico.Parar(nome));
+                case "restart":
+                    return ParaCada(resto, Reiniciar);
+                case "rm":
+                    var remocao = LinhaComando.Analisar(resto, new[] { "-f", "--force" }, Array.Empty<string>());
+                    var forcar = remocao.Tem("-f", "--force");
+                    return ParaCada(remocao.Posicionais, nome => Servico.Remover(nome, forcar));
+                case "ps":
+                    return Listar(resto);
+                case "logs":
+                    return Logs(resto);
+                case "exec":
+                    return Exec(resto);
+                case "stats":
+                    return Stats(resto);
+                case "inspect":
+                    return Inspecionar(resto);
+                case "build":
+                    return Build(resto);
+                case "images":
+                    return ListarImagens(resto);
+                case "rmi":
+                    return ParaCada(resto, nome => Imagens.Remover(nome));
+                case "commit":
+                    return Commit(resto);
+                case "save":
+                    return Salvar(resto);
+                case "load":
+                    return Carregar(resto);
+                case "volume":
+                    return Volume(resto);
+                case "scale":
+                    return Escalar(resto);
+                case "events":
+                    return Eventos(resto);
+                case "port":
+                    return Portas(resto);
+                case "compose":
+                    return Compose(resto);
+                case "__shim":
+                    return Shim(resto);
+                default:
+                    Console.Error.WriteLine("Comando desconhecido: '" + args[0] + "'.");
+                    ExibirAjuda();
+                    return 1;
+            }
+        }
+        catch (Exception excecao)
+        {
+            Console.Error.WriteLine("Erro: " + excecao.Message);
+            return 1;
+        }
+    }
+
+    private static int CriarOuExecutar(string[] argumentos, bool executar)
+    {
+        string[] flags = executar
+            ? new[] { "-d", "--detach", "--rm", "-i", "-t", "-it", "--privileged" }
+            : new[] { "--rm", "--privileged" };
+
+        string[] comValor =
+        {
+            "--name", "-e", "--env", "-m", "--memory", "--cpus", "--pids-limit",
+            "-v", "--volume", "--restart", "--replicas", "-p", "--publish"
+        };
+
+        var linha = LinhaComando.Analisar(argumentos, flags, comValor, true);
+
+        if (linha.Posicionais.Count == 0)
+        {
+            throw new ArgumentException("Informe a imagem. Ex.: minidocker run scratch echo ola");
+        }
+
+        var desanexado = linha.Tem("-d", "--detach");
+        var interativo = linha.Tem("-i", "-t", "-it");
+        if (desanexado && interativo)
+        {
+            throw new ArgumentException("As opcoes -d e -it nao podem ser usadas juntas.");
+        }
+
+        var textoReinicio = linha.Valor("--restart");
+        var opcoes = new OpcoesConteiner
+        {
+            Limites = LerLimites(linha),
+            Ambiente = LerAmbiente(linha),
+            RemoverAoFinalizar = linha.Tem("--rm"),
+            Volumes = linha.Valores("-v", "--volume").ToList(),
+            Portas = linha.Valores("-p", "--publish").ToList(),
+            Privilegiado = linha.Tem("--privileged"),
+            Reinicio = textoReinicio != null ? PoliticaReinicio.Interpretar(textoReinicio) : PoliticaReinicio.Nunca
+        };
+
+        var comando = linha.Posicionais.Count > 1 ? string.Join(' ', linha.Posicionais.Skip(1)) : null;
+
+        var textoReplicas = linha.Valor("--replicas");
+        if (textoReplicas != null)
+        {
+            if (executar && !desanexado)
+            {
+                throw new ArgumentException("--replicas roda em segundo plano: use run -d --replicas N.");
+            }
+
+            return CriarReplicas(linha, opcoes, comando, textoReplicas, executar);
+        }
+
+        var conteiner = Servico.Criar(linha.Valor("--name"), linha.Posicionais[0], comando, opcoes);
+
+        if (!executar)
+        {
+            Console.WriteLine(conteiner.Id);
+            return 0;
+        }
+
+        if (desanexado)
+        {
+            IniciarEmSegundoPlano(conteiner);
+            Console.WriteLine(conteiner.Id);
+            return 0;
+        }
+
+        return IniciarAnexado(conteiner.Nome, interativo);
+    }
+
+    private static int CriarReplicas(LinhaComando linha, OpcoesConteiner opcoes, string? comando, string texto, bool iniciar)
+    {
+        var grupo = linha.Valor("--name");
+        if (grupo == null)
+        {
+            throw new ArgumentException("Com --replicas, informe o nome do grupo com --name.");
+        }
+
+        if (!int.TryParse(texto, out var quantidade) || quantidade < 1)
+        {
+            throw new ArgumentException("--replicas invalido: '" + texto + "'.");
+        }
+
+        var portas = opcoes.Portas.Select(MapeamentoPorta.Interpretar);
+        ServicoConteiner.ValidarPortasDoGrupo(portas, quantidade);
+
+        if (Servico.ListarGrupo(grupo).Count > 0)
+        {
+            throw new InvalidOperationException("O grupo '" + grupo + "' ja existe. Use: minidocker scale " + grupo + "=" + quantidade);
+        }
+
+        var opcoesGrupo = opcoes with { Grupo = grupo };
+        var replicas = new List<Conteiner>();
+        for (var indice = 1; indice <= quantidade; indice++)
+        {
+            replicas.Add(Servico.Criar(ServicoConteiner.NomeReplica(grupo, indice), linha.Posicionais[0], comando, opcoesGrupo));
+        }
+
+        foreach (var replica in replicas)
+        {
+            if (iniciar)
+            {
+                IniciarEmSegundoPlano(replica);
+            }
+
+            Console.WriteLine(replica.Nome);
+        }
+
+        return 0;
+    }
+
+    private static int Escalar(string[] argumentos)
+    {
+        if (argumentos.Length == 0)
+        {
+            throw new ArgumentException("Uso: minidocker scale GRUPO=N [GRUPO=N...]");
+        }
+
+        foreach (var pedido in argumentos)
+        {
+            var igual = pedido.IndexOf('=');
+            if (igual <= 0 || !int.TryParse(pedido.Substring(igual + 1), out var quantidade))
+            {
+                throw new ArgumentException("Uso: minidocker scale GRUPO=N (recebido '" + pedido + "').");
+            }
+
+            var grupo = pedido.Substring(0, igual);
+            var antes = Servico.ListarGrupo(grupo).Select(c => c.Nome).ToHashSet();
+            var novas = Servico.Escalar(grupo, quantidade);
+            var atuais = Servico.ListarGrupo(grupo);
+
+            foreach (var removida in antes)
+            {
+                if (!atuais.Any(c => c.Nome == removida))
+                {
+                    Console.WriteLine("- " + removida + " removida");
+                }
+            }
+
+            foreach (var replica in atuais)
+            {
+                if (replica.Estado != EstadoConteiner.Executando)
+                {
+                    IniciarEmSegundoPlano(replica);
+                    var msg = novas.Any(n => n.Nome == replica.Nome) ? "+ " + replica.Nome + " criada" : "> " + replica.Nome + " iniciada";
+                    Console.WriteLine(msg);
+                }
+            }
+
+            Console.WriteLine(grupo + ": " + atuais.Count + " replica(s)");
+        }
+
+        return 0;
+    }
+
+    private static int Eventos(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-f", "--follow", "--erros" }, Array.Empty<string>());
+        var filtro = linha.Posicionais.ToHashSet();
+        var soErros = linha.Tem("--erros");
+        var registro = new RegistroEventos();
+
+        Action<Evento> imprimir = evento =>
+        {
+            if ((filtro.Count == 0 || filtro.Contains(evento.Conteiner)) && (!soErros || evento.EhErro))
+            {
+                Console.WriteLine(evento.EhErro ? evento + "  <<<" : evento.ToString());
+            }
+        };
+
+        var posicao = registro.Ler(0, imprimir);
+        if (!linha.Tem("-f", "--follow"))
+        {
+            return 0;
+        }
+
+        using (var cancelamento = new CancellationTokenSource())
+        {
+            Console.CancelKeyPress += (_, evento) =>
+            {
+                evento.Cancel = true;
+                cancelamento.Cancel();
+            };
+
+            while (!cancelamento.Token.WaitHandle.WaitOne(300))
+            {
+                posicao = registro.Ler(posicao, imprimir);
+            }
+        }
+
+        return 0;
+    }
+
+    private static int Iniciar(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-a", "--attach" }, Array.Empty<string>());
+        if (linha.Tem("-a", "--attach"))
+        {
+            if (linha.Posicionais.Count != 1)
+            {
+                throw new ArgumentException("start -a aceita um unico container.");
+            }
+
+            return IniciarAnexado(linha.Posicionais[0], false);
+        }
+
+        return ParaCada(linha.Posicionais, nome => IniciarEmSegundoPlano(Servico.Obter(nome)));
+    }
+
+    private static void Reiniciar(string nome)
+    {
+        if (Servico.Obter(nome).Estado == EstadoConteiner.Executando)
+        {
+            Servico.Parar(nome);
+        }
+
+        IniciarEmSegundoPlano(Servico.Obter(nome));
+    }
+
+    private static int IniciarAnexado(string nome, bool interativo)
+    {
+        Console.CancelKeyPress += (_, evento) =>
+        {
+            evento.Cancel = true;
+            if (!interativo)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        Servico.Parar(nome);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                });
+            }
+        };
+
+        var conteiner = Servico.Iniciar(nome, Console.WriteLine, interativo);
+        return conteiner.CodigoSaida ?? 1;
+    }
+
+    // Lanca o proprio binario como __shim para manter o Job Object vivo em segundo plano.
+    private static void IniciarEmSegundoPlano(Conteiner conteiner)
+    {
+        if (conteiner.Estado == EstadoConteiner.Executando)
+        {
+            throw new InvalidOperationException("O container '" + conteiner.Nome + "' ja esta em execucao.");
+        }
+
+        var informacoes = new ProcessStartInfo
+        {
+            FileName = Environment.ProcessPath!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+
+        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet")
+        {
+            informacoes.ArgumentList.Add(typeof(Program).Assembly.Location);
+        }
+
+        informacoes.ArgumentList.Add("__shim");
+        informacoes.ArgumentList.Add(conteiner.Nome);
+
+        using (var shim = Process.Start(informacoes)!)
+        {
+            shim.StandardInput.Close();
+            shim.StandardOutput.Close();
+            shim.StandardError.Close();
+
+            var anterior = conteiner.IniciadoEm;
+            var limite = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < limite)
+            {
+                if (Iniciou(conteiner.Nome, anterior))
+                {
+                    return;
+                }
+
+                if (shim.HasExited)
+                {
+                    if (Iniciou(conteiner.Nome, anterior))
+                    {
+                        return;
+                    }
+
+                    throw new InvalidOperationException(
+                        "Falha ao iniciar '" + conteiner.Nome + "'. Veja: minidocker logs " + conteiner.Nome);
+                }
+
+                Thread.Sleep(50);
+            }
+        }
+
+        throw new TimeoutException("O container '" + conteiner.Nome + "' demorou demais para iniciar.");
+    }
+
+    private static bool Iniciou(string nome, DateTime? inicioAnterior)
+    {
+        try
+        {
+            return Servico.Obter(nome).IniciadoEm != inicioAnterior;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    private static int Shim(string[] argumentos)
+    {
+        var conteiner = Servico.Iniciar(argumentos[0]);
+        return conteiner.CodigoSaida ?? 1;
+    }
+
+    private static int Listar(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-a", "--all", "-q", "--quiet" }, Array.Empty<string>());
+        var incluirTodos = linha.Tem("-a", "--all");
+
+        var conteineres = Servico.Listar()
+            .Where(c => incluirTodos || c.Estado == EstadoConteiner.Executando)
+            .OrderByDescending(c => c.CriadoEm)
+            .ToList();
+
+        if (linha.Tem("-q", "--quiet"))
+        {
+            foreach (var c in conteineres)
+            {
+                Console.WriteLine(c.Id);
+            }
+
+            return 0;
+        }
+
+        ImprimirConteineres(conteineres);
+        return 0;
+    }
+
+    private static int Logs(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-f", "--follow", "-t", "--timestamps" }, Array.Empty<string>());
+        if (linha.Posicionais.Count == 0)
+        {
+            throw new ArgumentException("Uso: minidocker logs [-f] [-t] CONTAINER|GRUPO...");
+        }
+
+        var nomes = new List<string>();
+        foreach (var nome in linha.Posicionais)
+        {
+            try
+            {
+                nomes.Add(Servico.Obter(nome).Nome);
+            }
+            catch (InvalidOperationException)
+            {
+                var grupo = Servico.ListarGrupo(nome);
+                if (grupo.Count == 0)
+                {
+                    throw;
+                }
+
+                foreach (var item in grupo)
+                {
+                    nomes.Add(item.Nome);
+                }
+            }
+        }
+
+        MostrarLogs(nomes, linha.Tem("-f", "--follow"), linha.Tem("-t", "--timestamps"));
+        return 0;
+    }
+
+    private static void MostrarLogs(IReadOnlyList<string> nomes, bool seguir, bool horario)
+    {
+        using (var cancelamento = new CancellationTokenSource())
+        {
+            Console.CancelKeyPress += (_, evento) =>
+            {
+                evento.Cancel = true;
+                cancelamento.Cancel();
+            };
+
+            ConsoleColor[] cores =
+            {
+                ConsoleColor.Cyan, ConsoleColor.Yellow, ConsoleColor.Green,
+                ConsoleColor.Magenta, ConsoleColor.Blue, ConsoleColor.Red
+            };
+            var largura = nomes.Max(n => n.Length);
+            var varios = nomes.Count > 1;
+
+            Servico.LerLogs(nomes, seguir, linhaLog =>
+            {
+                var momento = "";
+                if (horario && linhaLog.Momento.HasValue)
+                {
+                    momento = linhaLog.Momento.Value.ToLocalTime().ToString("HH:mm:ss.fff") + " ";
+                }
+
+                if (varios)
+                {
+                    Console.ForegroundColor = cores[IndiceDe(nomes, linhaLog.Conteiner) % cores.Length];
+                    Console.Write(linhaLog.Conteiner.PadRight(largura) + " | ");
+                    Console.ResetColor();
+                }
+
+                Console.WriteLine(momento + linhaLog.Texto);
+            }, cancelamento.Token);
+        }
+    }
+
+    private static int IndiceDe(IReadOnlyList<string> lista, string item)
+    {
+        for (var i = 0; i < lista.Count; i++)
+        {
+            if (lista[i] == item)
+            {
+                return i;
+            }
+        }
+
+        return 0;
+    }
+
+    private static int Portas(string[] argumentos)
+    {
+        if (argumentos.Length != 1)
+        {
+            throw new ArgumentException("Uso: minidocker port CONTAINER");
+        }
+
+        var conteiner = Servico.Obter(argumentos[0]);
+        if (conteiner.Estado != EstadoConteiner.Executando)
+        {
+            throw new InvalidOperationException("O container '" + conteiner.Nome + "' nao esta em execucao.");
+        }
+
+        foreach (var porta in conteiner.Portas)
+        {
+            Console.WriteLine(porta.PortaContainer + "/tcp -> " + porta.Ip + ":" + porta.PortaHostAtual + "   (interna " + porta.PortaInterna + ")");
+        }
+
+        return 0;
+    }
+
+    private static int Compose(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-f", "--follow", "-t", "--timestamps" }, new[] { "--file", "-F" });
+        var arquivo = linha.Valor("--file", "-F") ?? ArquivoCompose.NomePadrao;
+        var subcomando = linha.Posicionais.Count > 0 ? linha.Posicionais[0] : "";
+        var definicao = ArquivoCompose.Ler(arquivo);
+        var compose = new ServicoCompose(Servico, Imagens);
+
+        switch (subcomando)
+        {
+            case "up":
+                Console.WriteLine("Projeto " + definicao.Projeto + ": " + string.Join(" -> ", definicao.Servicos.Select(s => s.Nome)));
+                foreach (var conteiner in compose.Subir(definicao, Console.WriteLine))
+                {
+                    if (Servico.Obter(conteiner.Nome).Estado != EstadoConteiner.Executando)
+                    {
+                        IniciarEmSegundoPlano(Servico.Obter(conteiner.Nome));
+                        Console.WriteLine("[" + conteiner.Grupo + "] " + conteiner.Nome + " iniciado");
+                    }
+                }
+
+                ImprimirConteineres(compose.ListarProjeto(definicao.Projeto));
+                return 0;
+
+            case "down":
+                foreach (var nome in compose.Derrubar(definicao.Projeto))
+                {
+                    Console.WriteLine(nome + " removido");
+                }
+
+                Console.WriteLine("Volumes e imagens foram mantidos.");
+                return 0;
+
+            case "ps":
+                ImprimirConteineres(compose.ListarProjeto(definicao.Projeto));
+                return 0;
+
+            case "logs":
+                var doProjeto = compose.ListarProjeto(definicao.Projeto);
+                var nomes = new List<string>();
+                if (linha.Posicionais.Count > 1)
+                {
+                    var servicos = linha.Posicionais.Skip(1).ToHashSet();
+                    foreach (var c in doProjeto)
+                    {
+                        if (c.Grupo != null && servicos.Contains(c.Grupo))
+                        {
+                            nomes.Add(c.Nome);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var c in doProjeto)
+                    {
+                        nomes.Add(c.Nome);
+                    }
+                }
+
+                if (nomes.Count == 0)
+                {
+                    throw new InvalidOperationException("O projeto '" + definicao.Projeto + "' nao tem containers. Use: minidocker compose up");
+                }
+
+                MostrarLogs(nomes, linha.Tem("-f", "--follow"), linha.Tem("-t", "--timestamps"));
+                return 0;
+
+            case "config":
+                Console.WriteLine("projeto: " + definicao.Projeto + "  (pasta " + definicao.Diretorio + ")");
+                foreach (var s in definicao.Servicos)
+                {
+                    var texto = "[" + s.Nome + "] imagem=" + s.Imagem + " replicas=" + s.Replicas;
+                    if (s.Build != null)
+                    {
+                        texto += " build=" + s.Build;
+                    }
+                    if (s.Portas.Count > 0)
+                    {
+                        texto += " portas=" + string.Join(",", s.Portas);
+                    }
+                    if (s.Volumes.Count > 0)
+                    {
+                        texto += " volumes=" + string.Join(",", s.Volumes);
+                    }
+                    if (s.DependeDe.Count > 0)
+                    {
+                        texto += " depende=" + string.Join(",", s.DependeDe);
+                    }
+
+                    Console.WriteLine(texto);
+                }
+
+                return 0;
+
+            default:
+                throw new ArgumentException("Uso: minidocker compose [--file ARQUIVO] up | down | ps | logs [-f] [SERVICO...] | config");
+        }
+    }
+
+    private static int Exec(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-i", "-t", "-it" }, Array.Empty<string>(), true);
+        if (linha.Posicionais.Count < 2)
+        {
+            throw new ArgumentException("Uso: minidocker exec CONTAINER COMANDO");
+        }
+
+        Console.CancelKeyPress += (_, evento) => evento.Cancel = true;
+        return Servico.ExecutarNoConteiner(linha.Posicionais[0], string.Join(' ', linha.Posicionais.Skip(1)));
+    }
+
+    private static int Stats(string[] argumentos)
+    {
+        var nomes = argumentos.Length > 0
+            ? argumentos.ToList()
+            : Servico.Listar().Where(c => c.Estado == EstadoConteiner.Executando).Select(c => c.Nome).ToList();
+
+        var intervalo = TimeSpan.FromMilliseconds(500);
+        var antes = new Dictionary<string, ContabilidadeTrabalho?>();
+        foreach (var nome in nomes)
+        {
+            antes[nome] = TentarEstatisticas(nome);
+        }
+
+        Thread.Sleep(intervalo);
+
+        var linhas = new List<string[]>();
+        foreach (var nome in nomes)
+        {
+            var primeira = antes[nome];
+            var segunda = TentarEstatisticas(nome);
+            if (primeira == null || segunda == null)
+            {
+                continue;
+            }
+
+            var conteiner = Servico.Obter(nome);
+            var cpu = (segunda.TempoCpuMs - primeira.TempoCpuMs) / intervalo.TotalMilliseconds * 100;
+            var limiteMemoria = conteiner.Limites.MemoriaMaximaBytes.HasValue
+                ? FormatarBytes(conteiner.Limites.MemoriaMaximaBytes.Value)
+                : "-";
+            var limiteProcessos = conteiner.Limites.ProcessosMaximos.HasValue
+                ? conteiner.Limites.ProcessosMaximos.Value.ToString()
+                : "-";
+
+            linhas.Add(new[]
+            {
+                conteiner.Id,
+                conteiner.Nome,
+                string.Format("{0:F1}%", cpu),
+                FormatarBytes(segunda.PicoMemoriaBytes) + " / " + limiteMemoria,
+                segunda.ProcessosAtivos + " / " + limiteProcessos,
+                segunda.TotalProcessos.ToString()
+            });
+        }
+
+        ImprimirTabela(
+            new[] { "CONTAINER ID", "NOME", "CPU %", "MEM PICO / LIMITE", "PROCS / LIMITE", "PROCS CRIADOS" },
+            linhas);
+        return 0;
+    }
+
+    private static ContabilidadeTrabalho? TentarEstatisticas(string nome)
+    {
+        try
+        {
+            return Servico.Estatisticas(nome);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static int Inspecionar(string[] argumentos)
+    {
+        if (argumentos.Length == 0)
+        {
+            throw new ArgumentException("Uso: minidocker inspect CONTAINER|IMAGEM...");
+        }
+
+        var objetos = new List<object>();
+        foreach (var nome in argumentos)
+        {
+            try
+            {
+                objetos.Add(Servico.Obter(nome));
+            }
+            catch (InvalidOperationException)
+            {
+                objetos.Add(Imagens.Obter(nome));
+            }
+        }
+
+        var opcoes = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+        Console.WriteLine(JsonSerializer.Serialize(objetos, opcoes));
+        return 0;
+    }
+
+    private static int Build(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, Array.Empty<string>(), new[] { "-t", "--tag", "-f", "--file", "--cmd", "-e", "--env" });
+        var referencia = linha.Valor("-t", "--tag");
+        if (referencia == null)
+        {
+            throw new ArgumentException("Informe o nome da imagem com -t. Ex.: minidocker build -t app PASTA");
+        }
+
+        var contexto = linha.Posicionais.Count > 0 ? linha.Posicionais[0] : ".";
+
+        var imagem = Imagens.Construir(contexto, referencia, linha.Valor("-f", "--file"), Console.WriteLine,
+            linha.Valor("--cmd"), LerAmbiente(linha));
+
+        Console.WriteLine("Imagem " + imagem.Id + " construida como " + imagem.Referencia);
+        if (imagem.Comando != null)
+        {
+            Console.WriteLine("Comando padrao: " + imagem.Comando);
+        }
+        else
+        {
+            Console.WriteLine("Aviso: a imagem nao tem comando padrao. Informe no run (minidocker run " + imagem.Repositorio + " COMANDO) ou use --cmd no build.");
+        }
+
+        return 0;
+    }
+
+    private static int Volume(string[] argumentos)
+    {
+        var subcomando = argumentos.Length > 0 ? argumentos[0] : "ls";
+        var resto = argumentos.Length > 0 ? argumentos.Skip(1).ToArray() : Array.Empty<string>();
+
+        switch (subcomando)
+        {
+            case "ls":
+                var linhas = new List<string[]>();
+                foreach (var v in Volumes.Listar())
+                {
+                    linhas.Add(new[]
+                    {
+                        v.Nome,
+                        FormatarBytes(v.TamanhoBytes),
+                        v.Conteineres.Count > 0 ? string.Join(",", v.Conteineres) : "-",
+                        v.Caminho
+                    });
+                }
+
+                ImprimirTabela(new[] { "VOLUME", "TAMANHO", "USADO POR", "CAMINHO" }, linhas);
+                return 0;
+
+            case "create":
+                return ParaCada(resto, nome => Volumes.Criar(nome));
+
+            case "rm":
+                return ParaCada(resto, Volumes.Remover);
+
+            case "inspect":
+                if (resto.Length == 0)
+                {
+                    throw new ArgumentException("Uso: minidocker volume inspect NOME...");
+                }
+
+                var lista = new List<InfoVolume>();
+                foreach (var nome in resto)
+                {
+                    lista.Add(Volumes.Obter(nome));
+                }
+
+                var opcoes = new JsonSerializerOptions { WriteIndented = true };
+                Console.WriteLine(JsonSerializer.Serialize(lista, opcoes));
+                return 0;
+
+            default:
+                throw new ArgumentException("Uso: minidocker volume ls | create NOME | rm NOME | inspect NOME");
+        }
+    }
+
+    private static int ListarImagens(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, new[] { "-q", "--quiet" }, Array.Empty<string>());
+        var lista = Imagens.Listar();
+
+        if (linha.Tem("-q", "--quiet"))
+        {
+            foreach (var imagem in lista)
+            {
+                Console.WriteLine(imagem.Id);
+            }
+
+            return 0;
+        }
+
+        var linhas = new List<string[]>();
+        foreach (var i in lista)
+        {
+            linhas.Add(new[]
+            {
+                i.Repositorio,
+                i.Tag,
+                i.Id,
+                i.Comando != null ? "\"" + Truncar(i.Comando, 24) + "\"" : "-",
+                "ha " + Decorrido(i.CriadaEm),
+                FormatarBytes(i.TamanhoBytes)
+            });
+        }
+
+        ImprimirTabela(new[] { "REPOSITORIO", "TAG", "IMAGE ID", "COMANDO", "CRIADA", "TAMANHO" }, linhas);
+        return 0;
+    }
+
+    private static int Commit(string[] argumentos)
+    {
+        if (argumentos.Length != 2)
+        {
+            throw new ArgumentException("Uso: minidocker commit CONTAINER IMAGEM[:TAG]");
+        }
+
+        var imagem = Imagens.Commit(Servico.Obter(argumentos[0]), argumentos[1]);
+        Console.WriteLine(imagem.Id);
+        return 0;
+    }
+
+    private static int Salvar(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, Array.Empty<string>(), new[] { "-o", "--output" });
+        var arquivo = linha.Valor("-o", "--output");
+        if (arquivo == null || linha.Posicionais.Count != 1)
+        {
+            throw new ArgumentException("Uso: minidocker save -o ARQUIVO.zip IMAGEM");
+        }
+
+        Imagens.Exportar(linha.Posicionais[0], arquivo);
+        return 0;
+    }
+
+    private static int Carregar(string[] argumentos)
+    {
+        var linha = LinhaComando.Analisar(argumentos, Array.Empty<string>(), new[] { "-i", "--input" });
+        var arquivo = linha.Valor("-i", "--input");
+        if (arquivo == null)
+        {
+            throw new ArgumentException("Uso: minidocker load -i ARQUIVO.zip");
+        }
+
+        var imagem = Imagens.Importar(arquivo);
+        Console.WriteLine("Imagem carregada: " + imagem.Referencia + " (" + imagem.Id + ")");
+        return 0;
+    }
+
+    private static int ParaCada(IEnumerable<string> nomes, Action<string> acao)
+    {
+        var lista = nomes.ToList();
+        if (lista.Count == 0)
+        {
+            throw new ArgumentException("Informe ao menos um nome.");
+        }
+
+        var codigo = 0;
+        foreach (var nome in lista)
+        {
+            try
+            {
+                acao(nome);
+                Console.WriteLine(nome);
+            }
+            catch (Exception excecao)
+            {
+                Console.Error.WriteLine("Erro: " + excecao.Message);
+                codigo = 1;
+            }
+        }
+
+        return codigo;
+    }
+
+    private static LimitesRecursos LerLimites(LinhaComando linha)
+    {
+        var memoria = linha.Valor("-m", "--memory");
+        var cpus = linha.Valor("--cpus");
+        var processos = linha.Valor("--pids-limit");
+
+        return new LimitesRecursos
+        {
+            MemoriaMaximaBytes = memoria != null ? Unidades.LerBytes(memoria) : null,
+            PercentualMaximoCpu = cpus != null ? Unidades.LerPercentualCpu(cpus) : null,
+            ProcessosMaximos = processos != null ? Unidades.LerInteiro(processos, "--pids-limit") : null
+        };
+    }
+
+    private static Dictionary<string, string> LerAmbiente(LinhaComando linha)
+    {
+        var ambiente = new Dictionary<string, string>();
+        foreach (var definicao in linha.Valores("-e", "--env"))
+        {
+            var igual = definicao.IndexOf('=');
+            if (igual > 0)
+            {
+                ambiente[definicao.Substring(0, igual)] = definicao.Substring(igual + 1);
+            }
+            else
+            {
+                var valor = Environment.GetEnvironmentVariable(definicao);
+                if (valor != null)
+                {
+                    ambiente[definicao] = valor;
+                }
+            }
+        }
+
+        return ambiente;
+    }
+
+    private static void ImprimirConteineres(IEnumerable<Conteiner> conteineres)
+    {
+        var linhas = new List<string[]>();
+        foreach (var c in conteineres)
+        {
+            var portas = c.Estado == EstadoConteiner.Executando && c.Portas.Count > 0
+                ? string.Join(", ", c.Portas.Select(p => p.Descrever()))
+                : "";
+
+            linhas.Add(new[]
+            {
+                c.Id,
+                c.Imagem,
+                "\"" + Truncar(c.Comando, 24) + "\"",
+                "ha " + Decorrido(c.CriadoEm),
+                Status(c),
+                portas,
+                c.Nome
+            });
+        }
+
+        ImprimirTabela(
+            new[] { "CONTAINER ID", "IMAGEM", "COMANDO", "CRIADO", "STATUS", "PORTAS", "NOME" },
+            linhas);
+    }
+
+    private static string Status(Conteiner conteiner)
+    {
+        if (conteiner.Estado == EstadoConteiner.Executando)
+        {
+            if (conteiner.Reinicios > 0)
+            {
+                return "Executando ha " + Decorrido(conteiner.IniciadoEm) + ", " +
+                    conteiner.Reinicios + " reinicio(s) - ultimo: " + conteiner.MotivoTermino;
+            }
+
+            return "Executando ha " + Decorrido(conteiner.IniciadoEm);
+        }
+
+        if (conteiner.Estado == EstadoConteiner.Criado)
+        {
+            return "Criado";
+        }
+
+        var codigo = conteiner.CodigoSaida.HasValue ? conteiner.CodigoSaida.Value.ToString() : "?";
+        if (conteiner.Estado == EstadoConteiner.Parado)
+        {
+            return "Parado (" + codigo + ") ha " + Decorrido(conteiner.FinalizadoEm);
+        }
+
+        if (conteiner.MotivoTermino != null)
+        {
+            return conteiner.Estado + " (" + codigo + ": " + conteiner.MotivoTermino + ") ha " + Decorrido(conteiner.FinalizadoEm);
+        }
+
+        return conteiner.Estado + " (" + codigo + ") ha " + Decorrido(conteiner.FinalizadoEm);
+    }
+
+    private static string Decorrido(DateTime? instante)
+    {
+        if (!instante.HasValue)
+        {
+            return "?";
+        }
+
+        var tempo = DateTime.UtcNow - instante.Value;
+        if (tempo.TotalSeconds < 60)
+        {
+            return (int)tempo.TotalSeconds + " s";
+        }
+        if (tempo.TotalMinutes < 60)
+        {
+            return (int)tempo.TotalMinutes + " min";
+        }
+        if (tempo.TotalHours < 24)
+        {
+            return (int)tempo.TotalHours + " h";
+        }
+
+        return (int)tempo.TotalDays + " dias";
+    }
+
+    private static string FormatarBytes(long bytes)
+    {
+        string[] unidades = { "B", "KB", "MB", "GB" };
+        double valor = bytes;
+        var indice = 0;
+        while (valor >= 1024 && indice < unidades.Length - 1)
+        {
+            valor /= 1024;
+            indice++;
+        }
+
+        return indice == 0 ? bytes + " B" : string.Format("{0:F1} {1}", valor, unidades[indice]);
+    }
+
+    private static string Truncar(string texto, int tamanho)
+    {
+        if (texto.Length <= tamanho)
+        {
+            return texto;
+        }
+
+        return texto.Substring(0, tamanho - 1) + "…";
+    }
+
+    private static void ImprimirTabela(string[] cabecalho, IEnumerable<string[]> linhas)
+    {
+        var todas = linhas.Prepend(cabecalho).ToList();
+        var larguras = new int[cabecalho.Length];
+        for (var col = 0; col < cabecalho.Length; col++)
+        {
+            var max = 0;
+            foreach (var linha in todas)
+            {
+                if (linha[col].Length > max)
+                {
+                    max = linha[col].Length;
+                }
+            }
+
+            larguras[col] = max;
+        }
+
+        foreach (var linha in todas)
+        {
+            var celulas = new string[linha.Length];
+            for (var col = 0; col < linha.Length; col++)
+            {
+                celulas[col] = col == linha.Length - 1 ? linha[col] : linha[col].PadRight(larguras[col]);
+            }
+
+            Console.WriteLine(string.Join("   ", celulas));
+        }
+    }
+
+    private static void ExibirAjuda()
+    {
+        Console.WriteLine("""
 		Uso: minidocker COMANDO [OPCOES]
 
 		Containers:
@@ -938,7 +1135,7 @@ static void ExibirAjuda()
 		  compose up                       Constroi, cria e inicia todos os servicos
 		  compose down                     Para e remove os containers do projeto
 		  compose ps                       Containers do projeto
-		  compose logs [-f] [SERVICO...]   Logs de todos os servicos, juntos
+		  compose logs [-f] [-t] [SERVICO...] Logs de todos os servicos, juntos
 		  compose config                   Mostra o arquivo interpretado
 
 		Volumes:
@@ -961,76 +1158,98 @@ static void ExibirAjuda()
 		  minidocker stop web
 		  minidocker start web
 		""");
-}
+    }
 
-/// <summary>
-/// Separa as opções (<c>-d</c>, <c>--name x</c>, <c>--name=x</c>) dos
-/// argumentos posicionais.
-/// </summary>
-sealed class LinhaComando
-{
-	private readonly List<(string Nome, string Valor)> opcoes = [];
+    private sealed class LinhaComando
+    {
+        private readonly List<(string Nome, string Valor)> opcoes = new List<(string Nome, string Valor)>();
 
-	public List<string> Posicionais { get; } = [];
+        public List<string> Posicionais { get; } = new List<string>();
 
-	public bool Tem(params string[] nomes) => opcoes.Any(o => nomes.Contains(o.Nome));
+        public bool Tem(params string[] nomes)
+        {
+            return opcoes.Any(o => nomes.Contains(o.Nome));
+        }
 
-	public string? Valor(params string[] nomes) =>
-		opcoes.LastOrDefault(o => nomes.Contains(o.Nome)).Valor;
+        public string? Valor(params string[] nomes)
+        {
+            string? encontrado = null;
+            foreach (var o in opcoes)
+            {
+                if (nomes.Contains(o.Nome))
+                {
+                    encontrado = o.Valor;
+                }
+            }
 
-	public IEnumerable<string> Valores(params string[] nomes) =>
-		opcoes.Where(o => nomes.Contains(o.Nome)).Select(o => o.Valor);
+            return encontrado;
+        }
 
-	/// <param name="pararNoPosicional">
-	/// Tudo a partir do primeiro posicional fica sem interpretar. Em
-	/// <c>run scratch ping -n 3 127.0.0.1</c>, o <c>-n</c> é do ping.
-	/// </param>
-	public static LinhaComando Analisar(
-		IEnumerable<string> argumentos, string[] semValor, string[] comValor, bool pararNoPosicional = false)
-	{
-		var linha = new LinhaComando();
-		var lista = argumentos.ToList();
+        public IEnumerable<string> Valores(params string[] nomes)
+        {
+            return opcoes.Where(o => nomes.Contains(o.Nome)).Select(o => o.Valor);
+        }
 
-		for (var i = 0; i < lista.Count; i++)
-		{
-			var argumento = lista[i];
-			if (argumento.Length < 2 || argumento[0] != '-')
-			{
-				if (pararNoPosicional)
-				{
-					linha.Posicionais.AddRange(lista.Skip(i));
-					break;
-				}
+        public static LinhaComando Analisar(
+            IEnumerable<string> argumentos, string[] semValor, string[] comValor, bool pararNoPosicional = false)
+        {
+            var linha = new LinhaComando();
+            var lista = argumentos.ToList();
 
-				linha.Posicionais.Add(argumento);
-				continue;
-			}
+            for (var i = 0; i < lista.Count; i++)
+            {
+                var argumento = lista[i];
+                if (argumento.Length < 2 || argumento[0] != '-')
+                {
+                    if (pararNoPosicional)
+                    {
+                        linha.Posicionais.AddRange(lista.Skip(i));
+                        break;
+                    }
 
-			var igual = argumento.IndexOf('=');
-			var nome = igual > 0 ? argumento[..igual] : argumento;
+                    linha.Posicionais.Add(argumento);
+                    continue;
+                }
 
-			if (comValor.Contains(nome))
-			{
-				var valor = igual > 0 ? argumento[(igual + 1)..]
-					: i + 1 < lista.Count ? lista[++i]
-					: throw new ArgumentException($"A opcao {nome} precisa de um valor.");
-				linha.opcoes.Add((nome, valor));
-			}
-			else if (semValor.Contains(argumento))
-			{
-				linha.opcoes.Add((argumento, string.Empty));
-			}
-			else if (argumento[1] != '-' && argumento.Skip(1).All(letra => semValor.Contains($"-{letra}")))
-			{
-				// Flags curtas combinadas, como em "ps -aq".
-				linha.opcoes.AddRange(argumento.Skip(1).Select(letra => ($"-{letra}", string.Empty)));
-			}
-			else
-			{
-				throw new ArgumentException($"Opcao desconhecida: '{argumento}'.");
-			}
-		}
+                var igual = argumento.IndexOf('=');
+                var nome = igual > 0 ? argumento.Substring(0, igual) : argumento;
 
-		return linha;
-	}
+                if (comValor.Contains(nome))
+                {
+                    string valor;
+                    if (igual > 0)
+                    {
+                        valor = argumento.Substring(igual + 1);
+                    }
+                    else if (i + 1 < lista.Count)
+                    {
+                        valor = lista[++i];
+                    }
+                    else
+                    {
+                        throw new ArgumentException("A opcao " + nome + " precisa de um valor.");
+                    }
+
+                    linha.opcoes.Add((nome, valor));
+                }
+                else if (semValor.Contains(argumento))
+                {
+                    linha.opcoes.Add((argumento, string.Empty));
+                }
+                else if (argumento[1] != '-' && argumento.Skip(1).All(letra => semValor.Contains("-" + letra)))
+                {
+                    foreach (var letra in argumento.Skip(1))
+                    {
+                        linha.opcoes.Add(("-" + letra, string.Empty));
+                    }
+                }
+                else
+                {
+                    throw new ArgumentException("Opcao desconhecida: '" + argumento + "'.");
+                }
+            }
+
+            return linha;
+        }
+    }
 }

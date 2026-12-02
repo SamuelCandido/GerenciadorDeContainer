@@ -4,57 +4,30 @@ using MiniDocker.Nucleo.Servicos;
 
 namespace MiniDocker.Nucleo.Compose;
 
-/// <summary>Um serviço do compose: uma seção <c>[nome]</c> do arquivo.</summary>
 public sealed record DefinicaoServico
 {
     public required string Nome { get; init; }
     public required string Imagem { get; init; }
-
-    /// <summary>Pasta para construir a imagem antes de subir; <c>null</c> usa uma imagem que já existe.</summary>
     public string? Build { get; init; }
-
     public string? Comando { get; init; }
     public int Replicas { get; init; } = 1;
-    public IReadOnlyList<string> Volumes { get; init; } = [];
-    public IReadOnlyList<string> Portas { get; init; } = [];
+    public IReadOnlyList<string> Volumes { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> Portas { get; init; } = Array.Empty<string>();
     public IReadOnlyDictionary<string, string> Ambiente { get; init; } = new Dictionary<string, string>();
     public LimitesRecursos Limites { get; init; } = LimitesRecursos.Nenhum;
     public PoliticaReinicio Reinicio { get; init; } = PoliticaReinicio.Nunca;
     public bool Privilegiado { get; init; }
-
-    /// <summary>Serviços que precisam subir antes deste.</summary>
-    public IReadOnlyList<string> DependeDe { get; init; } = [];
+    public IReadOnlyList<string> DependeDe { get; init; } = Array.Empty<string>();
 }
 
-/// <summary>O arquivo inteiro: o nome do projeto e os serviços, já na ordem de subida.</summary>
 public sealed record DefinicaoCompose(string Projeto, string Diretorio, IReadOnlyList<DefinicaoServico> Servicos);
 
-/// <summary>
-/// Lê o <c>minicompose.ini</c>: um arquivo INI, de propósito — uma seção por
-/// serviço, uma opção por linha, as mesmas opções do <c>run</c>:
-///
-/// <code>
-/// projeto = relatorios
-///
-/// [processador]
-/// build    = processador
-/// replicas = 3
-/// volume   = ./fila:fila
-/// restart  = on-failure:3
-///
-/// [painel]
-/// build   = painel
-/// porta   = 8080:80
-/// volume  = ./fila:fila:ro
-/// depende = processador
-/// </code>
-///
-/// Caminhos relativos (<c>build</c> e pastas de <c>volume</c>) são relativos
-/// à pasta do arquivo.
-/// </summary>
-public static partial class ArquivoCompose
+// Leitor de minicompose.ini com ordenacao topologica das dependencias.
+public static class ArquivoCompose
 {
     public const string NomePadrao = "minicompose.ini";
+
+    private static readonly Regex PadraoNome = new Regex("^[a-z0-9][a-z0-9_-]{0,40}$", RegexOptions.Compiled);
 
     public static DefinicaoCompose Ler(string caminho)
     {
@@ -62,7 +35,7 @@ public static partial class ArquivoCompose
         if (!File.Exists(completo))
         {
             throw new FileNotFoundException(
-                $"Arquivo '{caminho}' nao encontrado. Crie um {NomePadrao} ou informe com -f.");
+                "Arquivo '" + caminho + "' nao encontrado. Crie um " + NomePadrao + " ou informe com --file.");
         }
 
         var diretorio = Path.GetDirectoryName(completo)!;
@@ -79,7 +52,7 @@ public static partial class ArquivoCompose
         {
             numero++;
             var linha = bruta.Trim();
-            if (linha.Length == 0 || linha[0] is '#' or ';')
+            if (linha.Length == 0 || linha[0] == '#' || linha[0] == ';')
             {
                 continue;
             }
@@ -88,42 +61,45 @@ public static partial class ArquivoCompose
             {
                 if (!linha.EndsWith(']'))
                 {
-                    throw Erro(numero, $"secao mal fechada: '{linha}'.");
+                    throw Erro(numero, "secao mal fechada: '" + linha + "'.");
                 }
 
-                var nome = linha[1..^1].Trim();
-                if (!PadraoNome().IsMatch(nome))
+                var nome = linha.Substring(1, linha.Length - 2).Trim();
+                if (!PadraoNome.IsMatch(nome))
                 {
-                    throw Erro(numero, $"nome de servico invalido: '{nome}'. Use letras minusculas, digitos, '_' ou '-'.");
+                    throw Erro(numero, "nome de servico invalido: '" + nome + "'. Use letras minusculas, digitos, '_' ou '-'.");
                 }
 
                 if (secoes.Any(s => s.Nome == nome))
                 {
-                    throw Erro(numero, $"o servico '{nome}' aparece duas vezes.");
+                    throw Erro(numero, "o servico '" + nome + "' aparece duas vezes.");
                 }
 
-                secoes.Add((nome, numero, []));
+                secoes.Add((nome, numero, new List<(string Chave, string Valor, int Linha)>()));
                 continue;
             }
 
             var igual = linha.IndexOf('=');
             if (igual <= 0)
             {
-                throw Erro(numero, $"esperado 'chave = valor', encontrado '{linha}'.");
+                throw Erro(numero, "esperado 'chave = valor', encontrado '" + linha + "'.");
             }
 
-            var chave = linha[..igual].Trim().ToLowerInvariant();
-            var valor = linha[(igual + 1)..].Trim();
+            var chave = linha.Substring(0, igual).Trim().ToLowerInvariant();
+            var valor = linha.Substring(igual + 1).Trim();
 
             if (secoes.Count == 0)
             {
-                projeto = chave == "projeto"
-                    ? NomeValido(valor)
-                    : throw Erro(numero, $"'{chave}' fora de um servico. Antes do primeiro [servico] so vale 'projeto'.");
+                if (chave != "projeto")
+                {
+                    throw Erro(numero, "'" + chave + "' fora de um servico. Antes do primeiro [servico] so vale 'projeto'.");
+                }
+
+                projeto = NomeValido(valor);
                 continue;
             }
 
-            secoes[^1].Opcoes.Add((chave, valor, numero));
+            secoes[secoes.Count - 1].Opcoes.Add((chave, valor, numero));
         }
 
         if (secoes.Count == 0)
@@ -131,17 +107,26 @@ public static partial class ArquivoCompose
             throw new FormatException("O compose nao define nenhum servico. Use [nome] para comecar um.");
         }
 
-        // Sem "projeto =", o nome vem da pasta do arquivo, como no docker compose.
-        projeto ??= NomeDaPasta(diretorio);
+        if (projeto == null)
+        {
+            projeto = NomeDaPasta(diretorio);
+        }
 
-        var servicos = secoes.Select(s => MontarServico(s.Nome, s.Linha, s.Opcoes, diretorio)).ToList();
+        var servicos = new List<DefinicaoServico>();
+        foreach (var s in secoes)
+        {
+            servicos.Add(MontarServico(s.Nome, s.Linha, s.Opcoes, diretorio));
+        }
+
         return new DefinicaoCompose(projeto, diretorio, OrdenarPorDependencia(servicos));
     }
 
     private static DefinicaoServico MontarServico(
         string nome, int linhaSecao, List<(string Chave, string Valor, int Linha)> opcoes, string diretorio)
     {
-        string? imagem = null, build = null, comando = null;
+        string? imagem = null;
+        string? build = null;
+        string? comando = null;
         var replicas = 1;
         var volumes = new List<string>();
         var portas = new List<string>();
@@ -151,67 +136,98 @@ public static partial class ArquivoCompose
         var privilegiado = false;
         var depende = new List<string>();
 
-        foreach (var (chave, valor, linha) in opcoes)
+        foreach (var item in opcoes)
         {
             try
             {
-                switch (chave)
+                switch (item.Chave)
                 {
-                    case "imagem": imagem = valor; break;
-                    case "build": build = Path.GetFullPath(Path.Combine(diretorio, valor)); break;
-                    case "comando": comando = valor; break;
-                    case "replicas":
-                        replicas = int.TryParse(valor, out var n) && n >= 1 ? n
-                            : throw new ArgumentException($"replicas precisa ser um numero maior que zero, nao '{valor}'.");
+                    case "imagem":
+                        imagem = item.Valor;
                         break;
-                    case "volume": volumes.Add(ResolverVolume(valor, diretorio)); break;
-                    case "porta": MapeamentoPorta.Interpretar(valor); portas.Add(valor); break;
-                    case "env":
-                        var igual = valor.IndexOf('=');
-                        if (igual <= 0)
+                    case "build":
+                        build = Path.GetFullPath(Path.Combine(diretorio, item.Valor));
+                        break;
+                    case "comando":
+                        comando = item.Valor;
+                        break;
+                    case "replicas":
+                        if (!int.TryParse(item.Valor, out var n) || n < 1)
                         {
-                            throw new ArgumentException($"env precisa ser CHAVE=valor, nao '{valor}'.");
+                            throw new ArgumentException("replicas precisa ser um numero maior que zero, nao '" + item.Valor + "'.");
                         }
 
-                        ambiente[valor[..igual].Trim()] = valor[(igual + 1)..].Trim();
+                        replicas = n;
                         break;
-                    case "memoria": limites = limites with { MemoriaMaximaBytes = Unidades.LerBytes(valor) }; break;
-                    case "cpus": limites = limites with { PercentualMaximoCpu = Unidades.LerPercentualCpu(valor) }; break;
-                    case "pids": limites = limites with { ProcessosMaximos = Unidades.LerInteiro(valor, "pids") }; break;
-                    case "restart": reinicio = PoliticaReinicio.Interpretar(valor); break;
-                    case "privilegiado": privilegiado = LerSimNao(valor); break;
+                    case "volume":
+                        volumes.Add(ResolverVolume(item.Valor, diretorio));
+                        break;
+                    case "porta":
+                        MapeamentoPorta.Interpretar(item.Valor);
+                        portas.Add(item.Valor);
+                        break;
+                    case "env":
+                        var igual = item.Valor.IndexOf('=');
+                        if (igual <= 0)
+                        {
+                            throw new ArgumentException("env precisa ser CHAVE=valor, nao '" + item.Valor + "'.");
+                        }
+
+                        ambiente[item.Valor.Substring(0, igual).Trim()] = item.Valor.Substring(igual + 1).Trim();
+                        break;
+                    case "memoria":
+                        limites = limites with { MemoriaMaximaBytes = Unidades.LerBytes(item.Valor) };
+                        break;
+                    case "cpus":
+                        limites = limites with { PercentualMaximoCpu = Unidades.LerPercentualCpu(item.Valor) };
+                        break;
+                    case "pids":
+                        limites = limites with { ProcessosMaximos = Unidades.LerInteiro(item.Valor, "pids") };
+                        break;
+                    case "restart":
+                        reinicio = PoliticaReinicio.Interpretar(item.Valor);
+                        break;
+                    case "privilegiado":
+                        privilegiado = LerSimNao(item.Valor);
+                        break;
                     case "depende":
-                        depende.AddRange(valor.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                        var listaDep = item.Valor.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        depende.AddRange(listaDep);
                         break;
                     default:
                         throw new ArgumentException(
-                            $"opcao desconhecida '{chave}'. Validas: imagem, build, comando, replicas, volume, porta, env, memoria, cpus, pids, restart, privilegiado, depende.");
+                            "opcao desconhecida '" + item.Chave + "'. Validas: imagem, build, comando, replicas, volume, porta, env, memoria, cpus, pids, restart, privilegiado, depende.");
                 }
             }
-            catch (Exception excecao) when (excecao is ArgumentException or FormatException)
+            catch (Exception excecao) when (excecao is ArgumentException || excecao is FormatException)
             {
-                throw Erro(linha, $"[{nome}] {excecao.Message}");
+                throw Erro(item.Linha, "[" + nome + "] " + excecao.Message);
             }
         }
 
-        if (imagem is null && build is null)
+        if (imagem == null && build == null)
         {
-            throw Erro(linhaSecao, $"[{nome}] precisa de 'imagem' ou 'build'.");
+            throw Erro(linhaSecao, "[" + nome + "] precisa de 'imagem' ou 'build'.");
         }
 
         try
         {
-            ServicoConteiner.ValidarPortasDoGrupo(portas.Select(MapeamentoPorta.Interpretar), replicas);
+            var mapeamentos = new List<MapeamentoPorta>();
+            foreach (var p in portas)
+            {
+                mapeamentos.Add(MapeamentoPorta.Interpretar(p));
+            }
+
+            ServicoConteiner.ValidarPortasDoGrupo(mapeamentos, replicas);
         }
         catch (ArgumentException excecao)
         {
-            throw Erro(linhaSecao, $"[{nome}] {excecao.Message}");
+            throw Erro(linhaSecao, "[" + nome + "] " + excecao.Message);
         }
 
         return new DefinicaoServico
         {
             Nome = nome,
-            // Com build e sem imagem, a imagem leva o nome do serviço.
             Imagem = imagem ?? nome,
             Build = build,
             Comando = comando,
@@ -226,18 +242,22 @@ public static partial class ArquivoCompose
         };
     }
 
-    /// <summary>
-    /// Ordem de subida: cada serviço depois dos que ele depende (ordenação
-    /// topológica). Um ciclo — a depende de b, b depende de a — é erro.
-    /// </summary>
     private static List<DefinicaoServico> OrdenarPorDependencia(List<DefinicaoServico> servicos)
     {
-        var porNome = servicos.ToDictionary(s => s.Nome);
+        var porNome = new Dictionary<string, DefinicaoServico>();
         foreach (var servico in servicos)
         {
-            if (servico.DependeDe.FirstOrDefault(d => !porNome.ContainsKey(d)) is { } inexistente)
+            porNome[servico.Nome] = servico;
+        }
+
+        foreach (var servico in servicos)
+        {
+            foreach (var dep in servico.DependeDe)
             {
-                throw new FormatException($"[{servico.Nome}] depende de '{inexistente}', que nao existe no arquivo.");
+                if (!porNome.ContainsKey(dep))
+                {
+                    throw new FormatException("[" + servico.Nome + "] depende de '" + dep + "', que nao existe no arquivo.");
+                }
             }
         }
 
@@ -245,64 +265,99 @@ public static partial class ArquivoCompose
         var visitando = new HashSet<string>();
         var feitos = new HashSet<string>();
 
-        void Visitar(DefinicaoServico servico)
+        foreach (var servico in servicos)
         {
-            if (feitos.Contains(servico.Nome))
-            {
-                return;
-            }
-
-            if (!visitando.Add(servico.Nome))
-            {
-                throw new FormatException($"Dependencia circular envolvendo '{servico.Nome}'.");
-            }
-
-            foreach (var dependencia in servico.DependeDe)
-            {
-                Visitar(porNome[dependencia]);
-            }
-
-            visitando.Remove(servico.Nome);
-            feitos.Add(servico.Nome);
-            ordem.Add(servico);
+            Visitar(servico, porNome, visitando, feitos, ordem);
         }
 
-        servicos.ForEach(Visitar);
         return ordem;
     }
 
-    /// <summary>Uma pasta do host relativa (<c>./fila</c>) passa a ser relativa ao arquivo, não ao terminal.</summary>
+    private static void Visitar(
+        DefinicaoServico servico,
+        Dictionary<string, DefinicaoServico> porNome,
+        HashSet<string> visitando,
+        HashSet<string> feitos,
+        List<DefinicaoServico> ordem)
+    {
+        if (feitos.Contains(servico.Nome))
+        {
+            return;
+        }
+
+        if (!visitando.Add(servico.Nome))
+        {
+            throw new FormatException("Dependencia circular envolvendo '" + servico.Nome + "'.");
+        }
+
+        foreach (var dependencia in servico.DependeDe)
+        {
+            Visitar(porNome[dependencia], porNome, visitando, feitos, ordem);
+        }
+
+        visitando.Remove(servico.Nome);
+        feitos.Add(servico.Nome);
+        ordem.Add(servico);
+    }
+
     private static string ResolverVolume(string valor, string diretorio)
     {
-        var (origem, destino, somenteLeitura) = EspecificacaoVolume.Separar(valor);
+        var esp = EspecificacaoVolume.Separar(valor);
+        var origem = esp.Origem;
         if (!EspecificacaoVolume.EhNomeado(origem) && !Path.IsPathRooted(origem))
         {
             origem = Path.GetFullPath(Path.Combine(diretorio, origem));
         }
 
-        return $"{origem}:{destino}{(somenteLeitura ? ":ro" : "")}";
+        return origem + ":" + esp.Destino + (esp.SomenteLeitura ? ":ro" : "");
     }
 
-    private static bool LerSimNao(string valor) => valor.ToLowerInvariant() switch
+    private static bool LerSimNao(string valor)
     {
-        "sim" or "s" or "true" or "yes" or "1" => true,
-        "nao" or "não" or "n" or "false" or "no" or "0" => false,
-        _ => throw new ArgumentException($"use sim ou nao, nao '{valor}'.")
-    };
+        switch (valor.ToLowerInvariant())
+        {
+            case "sim":
+            case "s":
+            case "true":
+            case "yes":
+            case "1":
+                return true;
+            case "nao":
+            case "não":
+            case "n":
+            case "false":
+            case "no":
+            case "0":
+                return false;
+            default:
+                throw new ArgumentException("use sim ou nao, nao '" + valor + "'.");
+        }
+    }
 
     private static string NomeDaPasta(string diretorio)
     {
-        var nome = Regex.Replace(
-            Path.GetFileName(Path.TrimEndingDirectorySeparator(diretorio)).ToLowerInvariant(), "[^a-z0-9_-]", "-").Trim('-');
-        return nome.Length == 0 ? "projeto" : nome[..Math.Min(nome.Length, 40)];
+        var pasta = Path.GetFileName(Path.TrimEndingDirectorySeparator(diretorio)).ToLowerInvariant();
+        var nome = Regex.Replace(pasta, "[^a-z0-9_-]", "-").Trim('-');
+        if (nome.Length == 0)
+        {
+            return "projeto";
+        }
+
+        return nome.Length > 40 ? nome.Substring(0, 40) : nome;
     }
 
-    private static string NomeValido(string nome) =>
-        PadraoNome().IsMatch(nome) ? nome : throw new FormatException(
-            $"Nome de projeto invalido: '{nome}'. Defina 'projeto = nome' no inicio do arquivo.");
+    private static string NomeValido(string nome)
+    {
+        if (PadraoNome.IsMatch(nome))
+        {
+            return nome;
+        }
 
-    private static FormatException Erro(int linha, string mensagem) => new($"Linha {linha}: {mensagem}");
+        throw new FormatException("Nome de projeto invalido: '" + nome + "'. Defina 'projeto = nome' no inicio do arquivo.");
+    }
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,40}$")]
-    private static partial Regex PadraoNome();
+    private static FormatException Erro(int linha, string mensagem)
+    {
+        return new FormatException("Linha " + linha + ": " + mensagem);
+    }
 }

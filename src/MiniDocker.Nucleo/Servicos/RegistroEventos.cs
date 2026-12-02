@@ -1,15 +1,22 @@
+using System.Text;
 using System.Text.Json;
 
 namespace MiniDocker.Nucleo.Servicos;
 
-/// <summary>Uma linha do <c>minidocker events</c>.</summary>
 public sealed record Evento(DateTime Momento, string Conteiner, string Tipo, string? Detalhe = null)
 {
-    /// <summary>Tipos que indicam um problema: aparecem destacados e filtram com <c>events --erros</c>.</summary>
-    public bool EhErro => Tipo is TiposEvento.Erro or TiposEvento.Falhou;
+    public bool EhErro
+    {
+        get { return Tipo == TiposEvento.Erro || Tipo == TiposEvento.Falhou; }
+    }
 
-    public override string ToString() =>
-        $"{Momento.ToLocalTime():yyyy-MM-dd HH:mm:ss}  {Conteiner,-16} {Tipo,-10} {Detalhe}".TrimEnd();
+    public override string ToString()
+    {
+        var linha = string.Format(
+            "{0:yyyy-MM-dd HH:mm:ss}  {1,-16} {2,-10} {3}",
+            Momento.ToLocalTime(), Conteiner, Tipo, Detalhe);
+        return linha.TrimEnd();
+    }
 }
 
 public static class TiposEvento
@@ -21,21 +28,13 @@ public static class TiposEvento
     public const string Reiniciando = "reiniciando";
     public const string Parado = "parado";
     public const string Removido = "removido";
-
-    /// <summary>Um evento de erro vindo do kernel (limite de memória, falha de processo...).</summary>
     public const string Erro = "erro";
 }
 
-/// <summary>
-/// O histórico de eventos de todos os containers, em <c>eventos.jsonl</c> (um
-/// JSON por linha). Vários processos gravam nele — cada shim, o CLI — então
-/// cada gravação acontece dentro da mesma seção crítica entre processos do
-/// <c>containers.json</c>: um arquivo de trava aberto com <c>FileShare.None</c>.
-/// Sem ela, duas gravações simultâneas no fim do arquivo se sobrescreveriam.
-/// </summary>
+// Grava e le eventos em eventos.jsonl com trava entre processos.
 public sealed class RegistroEventos
 {
-    private static readonly object Sincronizador = new();
+    private static readonly object Sincronizador = new object();
     private static readonly TimeSpan EsperaMaximaTrava = TimeSpan.FromSeconds(10);
 
     private readonly string caminho;
@@ -53,10 +52,12 @@ public sealed class RegistroEventos
 
         lock (Sincronizador)
         {
-            using var trava = AbrirTrava();
-            using var fluxo = new FileStream(caminho, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            using var escritor = new StreamWriter(fluxo);
-            escritor.Write(linha);
+            using (var trava = AbrirTrava())
+            using (var fluxo = new FileStream(caminho, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            using (var escritor = new StreamWriter(fluxo))
+            {
+                escritor.Write(linha);
+            }
         }
     }
 
@@ -76,7 +77,6 @@ public sealed class RegistroEventos
         }
     }
 
-    /// <summary>Lê os eventos a partir de <paramref name="posicao"/> e devolve onde parou, para o <c>events -f</c>.</summary>
     public long Ler(long posicao, Action<Evento> aoLer)
     {
         if (!File.Exists(caminho))
@@ -84,35 +84,47 @@ public sealed class RegistroEventos
             return posicao;
         }
 
-        using var fluxo = new FileStream(caminho, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        fluxo.Seek(posicao, SeekOrigin.Begin);
-        using var leitor = new StreamReader(fluxo);
-
-        // Só consome linhas completas: uma linha pela metade (sendo gravada
-        // agora) fica para a próxima leitura.
-        var consumido = posicao;
-        var resto = leitor.ReadToEnd();
-        var inicio = 0;
-        int fim;
-        while ((fim = resto.IndexOf('\n', inicio)) >= 0)
+        using (var fluxo = new FileStream(caminho, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         {
-            var texto = resto[inicio..fim].Trim();
-            consumido += System.Text.Encoding.UTF8.GetByteCount(resto.AsSpan(inicio, fim - inicio + 1));
-            inicio = fim + 1;
-
-            if (texto.Length > 0 && TentarLer(texto) is { } evento)
+            fluxo.Seek(posicao, SeekOrigin.Begin);
+            using (var leitor = new StreamReader(fluxo))
             {
-                aoLer(evento);
+                var consumido = posicao;
+                var resto = leitor.ReadToEnd();
+                var inicio = 0;
+
+                while (true)
+                {
+                    var fim = resto.IndexOf('\n', inicio);
+                    if (fim < 0)
+                    {
+                        break;
+                    }
+
+                    var trechoComQuebra = resto.Substring(inicio, fim - inicio + 1);
+                    var texto = resto.Substring(inicio, fim - inicio).Trim();
+                    consumido += Encoding.UTF8.GetByteCount(trechoComQuebra);
+                    inicio = fim + 1;
+
+                    if (texto.Length > 0)
+                    {
+                        var evento = TentarLer(texto);
+                        if (evento != null)
+                        {
+                            aoLer(evento);
+                        }
+                    }
+                }
+
+                return consumido;
             }
         }
-
-        return consumido;
     }
 
     public IReadOnlyList<Evento> LerTodos()
     {
         var eventos = new List<Evento>();
-        Ler(0, eventos.Add);
+        Ler(0, evento => eventos.Add(evento));
         return eventos;
     }
 

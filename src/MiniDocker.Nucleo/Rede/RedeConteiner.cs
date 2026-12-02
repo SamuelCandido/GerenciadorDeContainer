@@ -3,10 +3,6 @@ using MiniDocker.Nucleo.Modelos;
 
 namespace MiniDocker.Nucleo.Rede;
 
-/// <summary>
-/// As portas publicadas de um container durante uma execução: um proxy por
-/// porta, cada um com a sua porta interna sorteada.
-/// </summary>
 public sealed class RedeConteiner : IDisposable
 {
     private readonly List<ProxyTcp> proxies;
@@ -17,16 +13,18 @@ public sealed class RedeConteiner : IDisposable
         Mapeamentos = mapeamentos;
     }
 
-    /// <summary>Os mapeamentos com as portas desta execução preenchidas.</summary>
     public IReadOnlyList<MapeamentoPorta> Mapeamentos { get; }
 
-    public long Conexoes => proxies.Sum(p => p.Conexoes);
+    public long Conexoes
+    {
+        get { return proxies.Sum(p => p.Conexoes); }
+    }
 
-    /// <summary>Abre todas as portas, ou nenhuma: se uma falhar, as já abertas são fechadas.</summary>
     public static RedeConteiner Abrir(IEnumerable<MapeamentoPorta> portas)
     {
         var proxies = new List<ProxyTcp>();
         var mapeamentos = new List<MapeamentoPorta>();
+
         try
         {
             foreach (var porta in portas)
@@ -39,12 +37,22 @@ public sealed class RedeConteiner : IDisposable
         }
         catch
         {
-            proxies.ForEach(p => p.Dispose());
+            foreach (var proxy in proxies)
+            {
+                proxy.Dispose();
+            }
+
             throw;
         }
 
         return new RedeConteiner(proxies, mapeamentos);
     }
 
-    public void Dispose() => proxies.ForEach(p => p.Dispose());
+    public void Dispose()
+    {
+        foreach (var proxy in proxies)
+        {
+            proxy.Dispose();
+        }
+    }
 }

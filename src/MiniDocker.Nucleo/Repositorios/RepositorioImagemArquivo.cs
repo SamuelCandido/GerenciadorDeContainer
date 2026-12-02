@@ -12,10 +12,23 @@ public class RepositorioImagemArquivo : IRepositorioImagem
             Path.Combine(Workspace.Raiz(caminhoBase), "images.json"));
     }
 
-    public IReadOnlyList<Imagem> ObterTodas() => armazenamento.Ler().AsReadOnly();
+    public IReadOnlyList<Imagem> ObterTodas()
+    {
+        return armazenamento.Ler().AsReadOnly();
+    }
 
-    public Imagem? ObterPorReferencia(string referencia) =>
-        armazenamento.Ler().FirstOrDefault(i => i.Referencia == referencia);
+    public Imagem? ObterPorReferencia(string referencia)
+    {
+        foreach (var imagem in armazenamento.Ler())
+        {
+            if (imagem.Referencia == referencia)
+            {
+                return imagem;
+            }
+        }
+
+        return null;
+    }
 
     public Imagem? Salvar(Imagem imagem)
     {

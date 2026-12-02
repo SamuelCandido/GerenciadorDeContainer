@@ -64,7 +64,7 @@ Cada container é um **grupo de processos** criado dentro de um [Job Object](htt
 
 ### Limitações conhecidas
 
-- Containers só rodam no Windows; no Linux, a suíte roda tudo o que não executa processos (129 testes) e ignora os 20 que dependem do Windows.
+- Containers só rodam no Windows; no Linux, a suíte roda tudo o que não executa processos (130 testes) e ignora os 20 que dependem do Windows.
 - O confinamento bloqueia **escrita**, não leitura.
 - O `:ro` é um rótulo na pasta: a mesma pasta não pode ser só leitura num container e gravável em outro ao mesmo tempo (o MiniDocker recusa com uma mensagem).
 - Sem rede isolada: o container usa a pilha de rede do host. O `-p` publica portas, mas o programa ainda poderia abrir qualquer outra.
@@ -180,7 +180,7 @@ A sintaxe segue a do Docker. Containers e imagens podem ser referidos pelo nome 
 | `rm [-f] CONTAINER...` | Remove registro, rootfs e log; `-f` para antes se estiver rodando. Volumes ficam |
 | `ps [-a] [-q]` | Lista os em execução; `-a` inclui os parados |
 | `logs [-f] [-t] NOME...` | Saída do container; `-f` acompanha, `-t` mostra o horário. Com vários nomes, ou o nome de um grupo, junta tudo intercalado por horário |
-| `port CONTAINER` | Portas publicadas: `80/tcp -> 127.0.0.1:8080` |
+| `port CONTAINER` | Portas publicadas: `80/tcp -> 127.0.0.1:8080   (interna 51234)` |
 | `exec CONTAINER COMANDO` | Executa mais um processo **dentro do mesmo Job Object** |
 | `stats [CONTAINER...]` | CPU %, pico de memória e processos, lidos ao vivo do Job Object |
 | `inspect NOME...` | Registro completo em JSON (container ou imagem) |
@@ -373,7 +373,7 @@ depende = processador
 | `compose up` | Constrói as imagens, cria os containers que faltam (ajustando as réplicas) e sobe tudo, na ordem das dependências |
 | `compose down` | Para e remove os containers do projeto. Volumes e imagens ficam |
 | `compose ps` | Containers do projeto |
-| `compose logs [-f] [SERVICO...]` | Logs de todos os serviços numa saída só, com o nome de cada container colorido |
+| `compose logs [-f] [-t] [SERVICO...]` | Logs de todos os serviços numa saída só, com o nome de cada container colorido |
 | `compose config` | Mostra o arquivo interpretado: caminhos resolvidos e ordem de subida |
 
 O arquivo padrão é `minicompose.ini` na pasta atual; outro com `--file CAMINHO`. Erros apontam a linha: `Linha 12: [painel] opcao desconhecida 'cor'`. Cada serviço vira um grupo de réplicas (`painel-1`, `processador-1..3`), então `scale` e `logs GRUPO` funcionam nele também.
@@ -570,7 +570,7 @@ src/MiniDocker.Nucleo/
   Servicos/       Ciclo de vida, restart, escala, imagens, build, volumes, eventos, execução
 src/MiniDocker.Cli/      Interface de linha de comando e shim
 tests/MiniDocker.Testes/ Testes unitários
-exemplos/                backup, processador, painel, minicompose.ini e roteiro de demonstração
+exemplos/                backup, processador, painel, site, minicompose.ini e roteiro de demonstração
 docs/ETAPA-1.md          Conceitos: Job Objects, isolamento, contabilidade
 docs/ETAPA-2.md          Conceitos: segundo plano, job com nome, imagens
 docs/ETAPA-3.md          Conceitos: confinamento, criação suspensa, volumes, eventos, rede, escala, compose

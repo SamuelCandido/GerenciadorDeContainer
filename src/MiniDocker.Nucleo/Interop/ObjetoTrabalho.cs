@@ -4,34 +4,23 @@ using MiniDocker.Nucleo.Modelos;
 
 namespace MiniDocker.Nucleo.Interop;
 
-/// <summary>
-/// Envólucro sobre um Job Object do Windows. O container passa a ser o grupo de
-/// processos controlado por este objeto, e não mais um processo solto:
-///
-/// <list type="bullet">
-/// <item>os limites de memória, de nº de processos e de CPU são impostos pelo kernel;</item>
-/// <item>a contabilidade cobre todos os netos, não só o processo lançado;</item>
-/// <item>fechar o handle encerra o grupo inteiro, sem deixar órfãos.</item>
-/// </list>
-/// </summary>
+// Controla um Job Object do Windows: limites, restricoes de UI e contabilidade do grupo.
 public sealed class ObjetoTrabalho : IDisposable
 {
-    private const long UnidadesPorMilissegundo = 10_000; // intervalos de 100 ns
-    private const int ErroArquivoNaoEncontrado = 2; // ERROR_FILE_NOT_FOUND
-    private const int ErroJaExiste = 183; // ERROR_ALREADY_EXISTS
-    private const uint AcessoTotal = 0x1F001F; // JOB_OBJECT_ALL_ACCESS
+    private const long UnidadesPorMilissegundo = 10_000;
+    private const int ErroArquivoNaoEncontrado = 2;
+    private const int ErroJaExiste = 183;
+    private const uint AcessoTotal = 0x1F001F;
 
     private readonly SafeJobHandle handle;
 
-    /// <summary>
-    /// Cria o Job Object. Com <paramref name="nome"/>, o objeto fica visível
-    /// para outros processos da sessão, e o próprio nome funciona como trava:
-    /// o kernel não deixa existirem dois jobs com o mesmo nome, então o mesmo
-    /// container não pode ser iniciado duas vezes ao mesmo tempo.
-    /// </summary>
     public ObjetoTrabalho(LimitesRecursos limites, string? nome = null)
     {
-        ArgumentNullException.ThrowIfNull(limites);
+        if (limites == null)
+        {
+            throw new ArgumentNullException(nameof(limites));
+        }
+
         limites.Validar();
 
         handle = NativeMethods.CreateJobObjectW(IntPtr.Zero, nome);
@@ -41,9 +30,8 @@ public sealed class ObjetoTrabalho : IDisposable
                 "Nao foi possivel criar o Job Object do container.");
         }
 
-        // CreateJobObject devolve o job existente em vez de falhar, sinalizando
-        // pelo último erro. Usá-lo seria entrar no grupo de outro container.
-        if (nome is not null && Marshal.GetLastWin32Error() == ErroJaExiste)
+        // CreateJobObject retorna o objeto existente quando o nome ja existe.
+        if (nome != null && Marshal.GetLastWin32Error() == ErroJaExiste)
         {
             handle.Dispose();
             throw new InvalidOperationException("O container ja esta em execucao.");
@@ -59,52 +47,43 @@ public sealed class ObjetoTrabalho : IDisposable
         this.handle = handle;
     }
 
-    /// <summary>
-    /// Abre o job de um container em execução. Devolve <c>null</c> quando o nome
-    /// não existe mais no kernel — o que acontece assim que o último handle é
-    /// fechado, ou seja, quando o container terminou ou o processo dono morreu.
-    /// </summary>
     public static ObjetoTrabalho? Abrir(string nome)
     {
-        var handle = NativeMethods.OpenJobObjectW(AcessoTotal, false, nome);
-        if (!handle.IsInvalid)
+        var handleJob = NativeMethods.OpenJobObjectW(AcessoTotal, false, nome);
+        if (!handleJob.IsInvalid)
         {
-            return new ObjetoTrabalho(handle);
+            return new ObjetoTrabalho(handleJob);
         }
 
         var erro = Marshal.GetLastWin32Error();
-        handle.Dispose();
+        handleJob.Dispose();
         if (erro == ErroArquivoNaoEncontrado)
         {
             return null;
         }
 
-        throw new Win32Exception(erro, $"Nao foi possivel abrir o Job Object '{nome}'.");
+        throw new Win32Exception(erro, "Nao foi possivel abrir o Job Object '" + nome + "'.");
     }
 
-    /// <summary>O container está vivo enquanto o seu job existir no kernel.</summary>
     public static bool Existe(string nome)
     {
-        using var trabalho = Abrir(nome);
-        return trabalho is not null;
+        using (var trabalho = Abrir(nome))
+        {
+            return trabalho != null;
+        }
     }
 
-    /// <summary>
-    /// Separa o container do host nos recursos compartilhados do subsistema de
-    /// janelas. Estas restrições são impostas pelo kernel, não simuladas: o
-    /// processo passa a receber acesso negado ao tentar usá-los.
-    /// </summary>
     private void AplicarRestricoesUI()
     {
         var informacao = new JOBOBJECT_BASIC_UI_RESTRICTIONS
         {
             UIRestrictionsClass = (uint)(
-                RestricoesUI.Handles |                    // não alcança janelas de fora
+                RestricoesUI.Handles |
                 RestricoesUI.LerAreaTransferencia |
                 RestricoesUI.EscreverAreaTransferencia |
                 RestricoesUI.ParametrosDoSistema |
                 RestricoesUI.ConfiguracoesDeVideo |
-                RestricoesUI.AtomsGlobais |               // tabela de atoms própria
+                RestricoesUI.AtomsGlobais |
                 RestricoesUI.Desktop |
                 RestricoesUI.DesligarWindows)
         };
@@ -120,16 +99,6 @@ public sealed class ObjetoTrabalho : IDisposable
         }
     }
 
-    /// <summary>
-    /// Move o processo para dentro do grupo. A partir daqui todo processo que
-    /// ele criar nasce dentro do mesmo Job Object e herda os limites.
-    /// </summary>
-    /// <remarks>
-    /// O processo chega aqui ainda suspenso (<c>CREATE_SUSPENDED</c>): ele só
-    /// executa a primeira instrução depois de estar no grupo. Até a Etapa 2
-    /// havia uma janela entre o <c>Process.Start</c> e a atribuição, porque a
-    /// classe <c>Process</c> não expõe essa flag.
-    /// </remarks>
     internal void Atribuir(SafeKernelHandle processo)
     {
         if (!NativeMethods.AssignProcessToJobObject(handle, processo.DangerousGetHandle()))
@@ -139,10 +108,6 @@ public sealed class ObjetoTrabalho : IDisposable
         }
     }
 
-    /// <summary>
-    /// Lê o consumo acumulado do grupo. Continua funcionando depois que os
-    /// processos terminam, ao contrário das propriedades de <see cref="Process"/>.
-    /// </summary>
     public ContabilidadeTrabalho Contabilizar()
     {
         if (!NativeMethods.QueryInformationJobObject(
@@ -170,21 +135,18 @@ public sealed class ObjetoTrabalho : IDisposable
         var tempoTotal = contabilidade.TotalUserTime + contabilidade.TotalKernelTime;
 
         return new ContabilidadeTrabalho(
-            TempoCpuMs: (double)tempoTotal / UnidadesPorMilissegundo,
-            PicoMemoriaBytes: (long)limites.PeakJobMemoryUsed,
-            TotalProcessos: (int)contabilidade.TotalProcesses,
-            FalhasDePagina: contabilidade.TotalPageFaultCount,
-            ProcessosAtivos: (int)contabilidade.ActiveProcesses);
+            (double)tempoTotal / UnidadesPorMilissegundo,
+            (long)limites.PeakJobMemoryUsed,
+            (int)contabilidade.TotalProcesses,
+            contabilidade.TotalPageFaultCount,
+            (int)contabilidade.ActiveProcesses);
     }
 
-    /// <summary>
-    /// Passa a receber os eventos que o kernel posta sobre o grupo. Só o dono
-    /// do job chama isto, logo após criá-lo: um job aceita uma única porta.
-    /// </summary>
-    public MonitorEventosKernel MonitorarEventos(Action<EventoKernel> aoReceber) =>
-        new(handle, aoReceber);
+    public MonitorEventosKernel MonitorarEventos(Action<EventoKernel> aoReceber)
+    {
+        return new MonitorEventosKernel(handle, aoReceber);
+    }
 
-    /// <summary>Encerra de uma vez todos os processos do grupo.</summary>
     public void Encerrar(int codigoSaida = 1)
     {
         if (!NativeMethods.TerminateJobObject(handle, (uint)codigoSaida))
@@ -194,38 +156,36 @@ public sealed class ObjetoTrabalho : IDisposable
         }
     }
 
-    /// <summary>
-    /// Encerra o que sobrou do grupo sem fechar o handle, de modo que o nome do
-    /// job continue reservado até o registro do container ser atualizado.
-    /// </summary>
+    // Encerra processos restantes mantendo o handle aberto ate atualizar o registro.
     public void EncerrarRestantes()
     {
-        // Falhar aqui não muda o resultado: o Dispose, com KILL_ON_JOB_CLOSE,
-        // encerra o grupo de qualquer forma.
         NativeMethods.TerminateJobObject(handle, 1);
     }
 
-    public void Dispose() => handle.Dispose();
+    public void Dispose()
+    {
+        handle.Dispose();
+    }
 
     private void AplicarLimitesEstendidos(LimitesRecursos limites)
     {
-        var informacao = default(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+        var informacao = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
 
-        // Sem este sinalizador, fechar o handle deixaria os processos do
-        // container rodando soltos como órfãos.
+        // Garante que nenhum processo sobreviva quando o container acabar.
         var sinalizadores = LimitFlags.KillOnJobClose;
 
-        if (limites.MemoriaMaximaBytes is { } memoria)
+        if (limites.MemoriaMaximaBytes.HasValue)
         {
+            var memoria = limites.MemoriaMaximaBytes.Value;
             sinalizadores |= LimitFlags.MemoriaPorProcesso | LimitFlags.MemoriaDoTrabalho;
-            informacao.ProcessMemoryLimit = (nuint)memoria;
-            informacao.JobMemoryLimit = (nuint)memoria;
+            informacao.ProcessMemoryLimit = new UIntPtr((ulong)memoria);
+            informacao.JobMemoryLimit = new UIntPtr((ulong)memoria);
         }
 
-        if (limites.ProcessosMaximos is { } processos)
+        if (limites.ProcessosMaximos.HasValue)
         {
             sinalizadores |= LimitFlags.ProcessosAtivos;
-            informacao.BasicLimitInformation.ActiveProcessLimit = (uint)processos;
+            informacao.BasicLimitInformation.ActiveProcessLimit = (uint)limites.ProcessosMaximos.Value;
         }
 
         informacao.BasicLimitInformation.LimitFlags = (uint)sinalizadores;
@@ -243,7 +203,7 @@ public sealed class ObjetoTrabalho : IDisposable
 
     private void AplicarLimiteCpu(LimitesRecursos limites)
     {
-        if (limites.PercentualMaximoCpu is not { } percentual)
+        if (!limites.PercentualMaximoCpu.HasValue)
         {
             return;
         }
@@ -251,8 +211,7 @@ public sealed class ObjetoTrabalho : IDisposable
         var informacao = new JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
         {
             ControlFlags = (uint)(CpuRateFlags.Habilitado | CpuRateFlags.TetoRigido),
-            // A API espera o percentual multiplicado por 100.
-            CpuRate = (uint)(percentual * 100)
+            CpuRate = (uint)(limites.PercentualMaximoCpu.Value * 100)
         };
 
         if (!NativeMethods.SetInformationJobObject(

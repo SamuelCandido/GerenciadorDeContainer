@@ -5,68 +5,95 @@ namespace MiniDocker.Nucleo.Modelos;
 [JsonConverter(typeof(JsonStringEnumConverter<ModoReinicio>))]
 public enum ModoReinicio
 {
-    /// <summary>Nunca reinicia (padrão).</summary>
     Nao,
-
-    /// <summary>Reinicia só se o processo principal terminar com código diferente de zero.</summary>
     EmFalha,
-
-    /// <summary>Reinicia sempre que o processo principal terminar, até um <c>stop</c>.</summary>
     Sempre
 }
 
-/// <summary>
-/// <c>--restart no | on-failure[:N] | always</c>, como no Docker. Quem aplica é
-/// o dono do container: ao ver o processo principal terminar, decide se sobe
-/// outro dentro do mesmo Job Object. É o papel de um supervisor de processos —
-/// o <c>systemd</c> no Linux, as ações de recuperação de um serviço no Windows.
-/// </summary>
 public sealed record PoliticaReinicio
 {
     public ModoReinicio Modo { get; init; } = ModoReinicio.Nao;
-
-    /// <summary>Tentativas no <c>on-failure:N</c>; <c>null</c> é sem limite.</summary>
     public int? MaximoTentativas { get; init; }
 
-    public static PoliticaReinicio Nunca { get; } = new();
+    public static PoliticaReinicio Nunca { get; } = new PoliticaReinicio();
 
-    /// <param name="reiniciosFeitos">Quantos reinícios já houve nesta execução.</param>
-    public bool DeveReiniciar(int codigoSaida, int reiniciosFeitos) => Modo switch
+    public bool DeveReiniciar(int codigoSaida, int reiniciosFeitos)
     {
-        ModoReinicio.Sempre => true,
-        ModoReinicio.EmFalha => codigoSaida != 0 && (MaximoTentativas is null || reiniciosFeitos < MaximoTentativas),
-        _ => false
-    };
+        if (Modo == ModoReinicio.Sempre)
+        {
+            return true;
+        }
 
-    /// <summary>
-    /// Espera crescente entre tentativas (1 s, 2 s, 4 s... até 30 s): um
-    /// container que falha logo ao subir não vira um laço consumindo CPU.
-    /// </summary>
-    public static TimeSpan Espera(int reiniciosFeitos) =>
-        TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(reiniciosFeitos, 5))));
+        if (Modo == ModoReinicio.EmFalha)
+        {
+            if (codigoSaida == 0)
+            {
+                return false;
+            }
+
+            return !MaximoTentativas.HasValue || reiniciosFeitos < MaximoTentativas.Value;
+        }
+
+        return false;
+    }
+
+    // Backoff exponencial: 1s, 2s, 4s... ate 30s.
+    public static TimeSpan Espera(int reiniciosFeitos)
+    {
+        var segundos = Math.Min(30, Math.Pow(2, Math.Min(reiniciosFeitos, 5)));
+        return TimeSpan.FromSeconds(segundos);
+    }
 
     public static PoliticaReinicio Interpretar(string texto)
     {
         var partes = texto.Split(':', 2);
-        return partes[0].ToLowerInvariant() switch
+        var modo = partes[0].ToLowerInvariant();
+
+        if (modo == "no" && partes.Length == 1)
         {
-            "no" when partes.Length == 1 => Nunca,
-            "always" when partes.Length == 1 => new PoliticaReinicio { Modo = ModoReinicio.Sempre },
-            "on-failure" => new PoliticaReinicio
+            return Nunca;
+        }
+
+        if (modo == "always" && partes.Length == 1)
+        {
+            return new PoliticaReinicio { Modo = ModoReinicio.Sempre };
+        }
+
+        if (modo == "on-failure")
+        {
+            int? maximo = null;
+            if (partes.Length == 2)
+            {
+                if (!int.TryParse(partes[1], out var n) || n <= 0)
+                {
+                    throw new ArgumentException("--restart invalido: '" + texto + "'. Ex.: on-failure:3");
+                }
+
+                maximo = n;
+            }
+
+            return new PoliticaReinicio
             {
                 Modo = ModoReinicio.EmFalha,
-                MaximoTentativas = partes.Length == 1 ? null
-                    : int.TryParse(partes[1], out var n) && n > 0 ? n
-                    : throw new ArgumentException($"--restart invalido: '{texto}'. Ex.: on-failure:3")
-            },
-            _ => throw new ArgumentException($"--restart invalido: '{texto}'. Use no, on-failure[:N] ou always.")
-        };
+                MaximoTentativas = maximo
+            };
+        }
+
+        throw new ArgumentException("--restart invalido: '" + texto + "'. Use no, on-failure[:N] ou always.");
     }
 
-    public override string ToString() => Modo switch
+    public override string ToString()
     {
-        ModoReinicio.Sempre => "always",
-        ModoReinicio.EmFalha => MaximoTentativas is { } n ? $"on-failure:{n}" : "on-failure",
-        _ => "no"
-    };
+        if (Modo == ModoReinicio.Sempre)
+        {
+            return "always";
+        }
+
+        if (Modo == ModoReinicio.EmFalha)
+        {
+            return MaximoTentativas.HasValue ? "on-failure:" + MaximoTentativas.Value : "on-failure";
+        }
+
+        return "no";
+    }
 }

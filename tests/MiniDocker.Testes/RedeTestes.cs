@@ -111,7 +111,7 @@ public class RedeTestes : IDisposable
     [Fact]
     public void RedeSorteiaPortaInternaEDoHost()
     {
-        using var rede = RedeConteiner.Abrir([MapeamentoPorta.Interpretar("80")]);
+        using var rede = RedeConteiner.Abrir(new[] { MapeamentoPorta.Interpretar("80") });
 
         var porta = rede.Mapeamentos.Single();
         Assert.NotNull(porta.PortaInterna);
@@ -122,19 +122,19 @@ public class RedeTestes : IDisposable
     [Fact]
     public void CriarGuardaAsPortasERecusaRepetidas()
     {
-        var conteiner = servico.Criar("web", "scratch", "x", new OpcoesConteiner { Portas = ["8080:80", "9443:443"] });
-        Assert.Equal([80, 443], conteiner.Portas.Select(p => p.PortaContainer));
+        var conteiner = servico.Criar("web", "scratch", "x", new OpcoesConteiner { Portas = new[] { "8080:80", "9443:443" } });
+        Assert.Equal(new[] { 80, 443 }, conteiner.Portas.Select(p => p.PortaContainer));
 
         Assert.Throws<ArgumentException>(() =>
-            servico.Criar("w2", "scratch", "x", new OpcoesConteiner { Portas = ["8080:80", "8081:80"] }));
+            servico.Criar("w2", "scratch", "x", new OpcoesConteiner { Portas = new[] { "8080:80", "8081:80" } }));
         Assert.Throws<ArgumentException>(() =>
-            servico.Criar("w3", "scratch", "x", new OpcoesConteiner { Portas = ["8080:80", "8080:81"] }));
+            servico.Criar("w3", "scratch", "x", new OpcoesConteiner { Portas = new[] { "8080:80", "8080:81" } }));
     }
 
     [Fact]
     public void ReplicasNaoPodemDividirUmaPortaFixa()
     {
-        servico.Criar("web-1", "scratch", "x", new OpcoesConteiner { Grupo = "web", Portas = ["8080:80"] });
+        servico.Criar("web-1", "scratch", "x", new OpcoesConteiner { Grupo = "web", Portas = new[] { "8080:80" } });
 
         var erro = Assert.Throws<ArgumentException>(() => servico.Escalar("web", 2));
         Assert.Contains("-p 80", erro.Message);
@@ -143,11 +143,16 @@ public class RedeTestes : IDisposable
     [Fact]
     public void ReplicasComPortaSorteadaEscalam()
     {
-        servico.Criar("web-1", "scratch", "x", new OpcoesConteiner { Grupo = "web", Portas = ["80"] });
+        servico.Criar("web-1", "scratch", "x", new OpcoesConteiner { Grupo = "web", Portas = new[] { "80" } });
 
         var novas = servico.Escalar("web", 3);
 
-        Assert.All(novas, c => Assert.True(c.Portas.Single() is { PortaHost: 0, PortaContainer: 80 }));
+        Assert.All(novas, c =>
+        {
+            var p = c.Portas.Single();
+            Assert.Equal(0, p.PortaHost);
+            Assert.Equal(80, p.PortaContainer);
+        });
     }
 
     [FatoWindows]
@@ -156,9 +161,10 @@ public class RedeTestes : IDisposable
         var saida = new List<string>();
 
         var conteiner = servico.Executar("web", "scratch", "echo %PORT% %PORT_80%",
-            new OpcoesConteiner { Portas = ["80"] }, saida.Add);
+            new OpcoesConteiner { Portas = new[] { "80" } }, saida.Add);
 
-        var portas = saida.Single().Split(' ');
+        var linha = saida.Single(l => !l.StartsWith("[minidocker]", StringComparison.Ordinal));
+        var portas = linha.Trim().Split(' ');
         Assert.Equal(portas[0], portas[1]);
         Assert.Equal(conteiner.Portas.Single().PortaInterna.ToString(), portas[0]);
     }
@@ -176,7 +182,7 @@ public class RedeTestes : IDisposable
         return leitor.ReadToEnd();
     }
 
-    /// <summary>Faz o papel do programa do container: responde "eco: " + o que recebeu.</summary>
+    // Servidor de eco usado nos testes do proxy.
     private sealed class ServidorEco : IDisposable
     {
         private readonly TcpListener ouvinte = new(IPAddress.Loopback, 0);

@@ -12,10 +12,24 @@ public class RepositorioConteinerArquivo : IRepositorioConteiner
             Path.Combine(Workspace.Raiz(caminhoBase), "containers.json"));
     }
 
-    public IReadOnlyList<Conteiner> ObterTodos() => armazenamento.Ler().AsReadOnly();
+    public IReadOnlyList<Conteiner> ObterTodos()
+    {
+        return armazenamento.Ler().AsReadOnly();
+    }
 
-    public Conteiner? ObterPorNome(string nome) =>
-        armazenamento.Ler().FirstOrDefault(c => MesmoNome(c, nome));
+    public Conteiner? ObterPorNome(string nome)
+    {
+        var todos = armazenamento.Ler();
+        foreach (var conteiner in todos)
+        {
+            if (MesmoNome(conteiner, nome))
+            {
+                return conteiner;
+            }
+        }
+
+        return null;
+    }
 
     public void Salvar(Conteiner conteiner)
     {
@@ -39,8 +53,12 @@ public class RepositorioConteinerArquivo : IRepositorioConteiner
     {
         return armazenamento.Alterar(conteineres =>
         {
-            var conteiner = conteineres.FirstOrDefault(c => MesmoNome(c, nome))
-                ?? throw new InvalidOperationException($"Container '{nome}' nao existe.");
+            var conteiner = conteineres.FirstOrDefault(c => MesmoNome(c, nome));
+            if (conteiner == null)
+            {
+                throw new InvalidOperationException("Container '" + nome + "' nao existe.");
+            }
+
             alteracao(conteiner);
             return conteiner;
         });
@@ -51,6 +69,8 @@ public class RepositorioConteinerArquivo : IRepositorioConteiner
         armazenamento.Alterar(conteineres => conteineres.RemoveAll(c => MesmoNome(c, nome)));
     }
 
-    private static bool MesmoNome(Conteiner conteiner, string nome) =>
-        string.Equals(conteiner.Nome, nome, StringComparison.Ordinal);
+    private static bool MesmoNome(Conteiner conteiner, string nome)
+    {
+        return string.Equals(conteiner.Nome, nome, StringComparison.Ordinal);
+    }
 }

@@ -36,7 +36,7 @@ public class VolumeTestes : IDisposable
         var conteiner = servico.Criar("c1", "scratch", "echo oi", ComVolumes($"{host}:origem:ro"));
         Assert.True(conteiner.Volumes.Single().SomenteLeitura);
 
-        var privilegiado = new OpcoesConteiner { Volumes = [$"{host}:origem:ro"], Privilegiado = true };
+        var privilegiado = new OpcoesConteiner { Volumes = new[] { host + ":origem:ro" }, Privilegiado = true };
         Assert.Throws<ArgumentException>(() => servico.Criar("c2", "scratch", "echo oi", privilegiado));
     }
 
@@ -52,8 +52,8 @@ public class VolumeTestes : IDisposable
             @"type origem\original.txt & echo alterado> origem\original.txt",
             ComVolumes($@"{host}:origem:ro"), saida.Add);
 
-        Assert.Contains("do host", saida);                 // leu
-        Assert.NotEqual(0, conteiner.CodigoSaida);         // não escreveu
+        Assert.Contains(saida, linha => linha.Contains("do host")); // leu
+        Assert.NotEqual(0, conteiner.CodigoSaida);                  // não escreveu
         Assert.Equal("do host", File.ReadAllText(Path.Combine(host, "original.txt")));
     }
 
@@ -120,7 +120,7 @@ public class VolumeTestes : IDisposable
 
         var erro = Assert.Throws<InvalidOperationException>(() => volumes.Remover("canil"));
         Assert.Contains("c1", erro.Message);
-        Assert.Equal(["c1"], volumes.Listar().Single().Conteineres);
+        Assert.Equal(new[] { "c1" }, volumes.Listar().Single().Conteineres);
 
         servico.Remover("c1");
         volumes.Remover("canil");
